@@ -1,0 +1,35 @@
+syntax = "proto3";
+
+package pollingpb;
+
+import "gorums.proto";
+import "hotstuffpb/hotstuff.proto";
+
+option go_package = "github.com/relab/hotstuff/internal/proto/pollingpb";
+
+// Polling is the latency-probe service of PoLLiNg (design: Components 5 and
+// Measurement). A replica times a Ping round trip to every peer.
+service Polling {
+  // Ping is a plain per-node RPC: the caller measures how long the reply takes.
+  rpc Ping(PingRequest) returns (PingReply) {}
+}
+
+// PingRequest and PingReply are empty on purpose: only the timing matters.
+message PingRequest {}
+message PingReply {}
+
+// Measurement is one probed peer and the RTT in microseconds (capped at the
+// uint32 maximum by the encoder).
+message Measurement {
+  uint32 Target = 1;
+  uint32 RTTMicros = 2;
+}
+
+// RTTReport is the signed message a replica publishes as a client command.
+// The signature covers the report with Signature unset (see pollingreport.go).
+message RTTReport {
+  uint32 Prober = 1;
+  uint64 Seq = 2;
+  repeated Measurement Entries = 3;
+  hotstuffpb.QuorumSignature Signature = 4;
+}
