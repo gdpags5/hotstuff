@@ -88,8 +88,13 @@ func TestSelectBelowFloor(t *testing.T) {
 	}
 }
 
-// TestSelectIgnoresEntryOrder: every replica may receive reports in a different
-// order, so the outcome must not depend on it (determinism across replicas).
+// TestSelectIgnoresEntryOrder: the outcome must not depend on the order of the
+// entries when each (prober, target) pair occurs once, which is what the
+// module passes (the codec voids a report that repeats a target). For a
+// repeated pair the first entry wins, so there order does matter; see the
+// "repeated pair: first entry wins" case of TestCandidates. The module also
+// builds the entry list in a fixed order (by prober ID), so all replicas pass
+// the same list anyway.
 func TestSelectIgnoresEntryOrder(t *testing.T) {
 	shuffled := slices.Clone(sevenNodes)
 	rng := rand.New(rand.NewPCG(42, 0))

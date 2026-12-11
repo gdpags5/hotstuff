@@ -10,6 +10,15 @@ import (
 	"github.com/relab/hotstuff/security/blockchain"
 )
 
+// New builds the leader-rotation module called name (round-robin when name is
+// empty). chainLength is the consensus chain length, used by the modules that
+// look back along the committed chain (carousel, reputation, polling).
+// The last two parameters are read only by the polling module:
+//   - verifier checks the signatures on the RTT reports that committed blocks
+//     carry, against the replicas' configured public keys (reviewer R1.2); the
+//     worker passes the replica's crypto.Base.
+//   - pollingOpts holds its tunable options (PollingOptions; a zero value
+//     selects the defaults).
 func New(
 	logger logging.Logger,
 	config *core.RuntimeConfig,

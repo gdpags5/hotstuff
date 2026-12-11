@@ -9,6 +9,7 @@
 // shared state), so every correct replica fed the same reports computes the
 // same leader. That determinism is what makes the rule safe to run without
 // any extra coordination.
+
 package leaderrotation
 
 import (

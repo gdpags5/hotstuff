@@ -66,8 +66,10 @@ type Polling struct {
 	mu sync.Mutex
 	// newest holds, per prober, its committed report with the highest Seq.
 	newest map[hotstuff.ID]proberReport
-	// folded is true once lastFolded is meaningful (a zero Hash is a valid
-	// value, so a separate flag is needed).
+	// folded says whether lastFolded holds a real block hash yet. A Hash is
+	// a fixed-size byte array, a value type that cannot be nil (its zero
+	// value is all zero bytes), so this flag does the job of Java's null
+	// check for "nothing folded yet".
 	folded     bool
 	lastFolded hotstuff.Hash // hash of the newest block already folded in
 	// stats counts views by how their leader was chosen (see count);
@@ -98,14 +100,16 @@ type PollingStats struct {
 }
 
 // proberReport is one prober's report as kept by fold: its signed sequence
-// number and its entries.
+// number and its entries. Go idiom: []RTTEntry is a slice, a growable view
+// of an array (Go's counterpart of Java's ArrayList); append adds to it.
 type proberReport struct {
 	seq     uint64
 	entries []RTTEntry
 }
 
 // NewPolling creates the module. chainLength is the consensus chain length L
-// (3 for chained HotStuff). A MinReports of zero or less selects the default 2f+1, resolved per call.
+// (3 for chained HotStuff). verifier checks the report signatures. A
+// MinReports of zero or less selects the default 2f+1, resolved per call.
 func NewPolling(
 	chainLength int,
 	blocks BlockSource,
@@ -192,6 +196,9 @@ func (p *Polling) choose(v hotstuff.View) (hotstuff.ID, string) {
 	if minReports <= 0 {
 		minReports = floor
 	}
+	// Go idiom: Select returns two results; ok says whether leader is usable
+	// (where Java would return null or throw). The same "value, ok" pattern
+	// appears below for map lookups and cache reads.
 	leader, ok := Select(seed, v, entries, minReports, floor)
 	if !ok {
 		return fallback("below-floor")
@@ -287,6 +294,11 @@ func (p *Polling) fold(c *hotstuff.Block) bool {
 		for _, cmd := range b.Commands().GetCommands() {
 			// DecodeReport rejects everything that is not a valid, correctly
 			// signed report, so ordinary client commands are skipped silently.
+			// It accepts a report only if its signature verifies against the
+			// prober's own key from the configuration, so a replica can only
+			// speak for itself (reviewer R1.2), and voids a report that names
+			// a target twice (R1.1). validTargets then voids reports with
+			// impossible targets (R1.1, see there).
 			prober, seq, entries, ok := DecodeReport(p.verifier, cmd.GetData())
 			if !ok || !p.validTargets(prober, entries) {
 				continue

@@ -31,7 +31,11 @@ const (
 // real cryptography is needed for the chain's quorum certificates.
 type fakeQCSig struct{}
 
+// ToBytes returns placeholder bytes; nothing checks them.
 func (fakeQCSig) ToBytes() []byte { return []byte("fake") }
+
+// Participants names replica 1 as the only signer: a non-empty set is all the
+// QC needs to look like a real (non-start-up) certificate.
 func (fakeQCSig) Participants() hotstuff.IDSet {
 	set := &crypto.Bitfield{}
 	set.Add(1)
@@ -43,6 +47,8 @@ func (fakeQCSig) Participants() hotstuff.IDSet {
 // (no "implements" keyword as in Java).
 type fakeChain map[hotstuff.Hash]*hotstuff.Block
 
+// LocalGet looks the block up by hash; ok is false if the test removed it
+// (see TestPollingMissingBlockFallsBack).
 func (c fakeChain) LocalGet(h hotstuff.Hash) (*hotstuff.Block, bool) {
 	b, ok := c[h]
 	return b, ok
@@ -51,6 +57,7 @@ func (c fakeChain) LocalGet(h hotstuff.Hash) (*hotstuff.Block, bool) {
 // fakeCommitted is a settable CommittedSource.
 type fakeCommitted struct{ block *hotstuff.Block }
 
+// CommittedBlock returns whatever block the test set as committed.
 func (f *fakeCommitted) CommittedBlock() *hotstuff.Block { return f.block }
 
 // pollingEnv is one test world: a chain of views 1..60, a committed-block
@@ -62,8 +69,8 @@ type pollingEnv struct {
 	polling   *leaderrotation.Polling
 }
 
-// manilaReports returns, for prober, the reports of the design's Manila
-// scenario: every other target at 69.3 / 75.3 / 75.3 / 221.6 ms (targets 1..4).
+// manilaRTTs returns, for prober, the RTTs of the design's Manila scenario:
+// every other target at 69.3 / 75.3 / 75.3 / 221.6 ms (targets 1..4).
 func manilaRTTs(prober hotstuff.ID) []leaderrotation.TargetRTT {
 	rtt := map[hotstuff.ID]time.Duration{
 		1: 69300 * time.Microsecond,
@@ -74,6 +81,8 @@ func manilaRTTs(prober hotstuff.ID) []leaderrotation.TargetRTT {
 	return rttsFrom(prober, rtt)
 }
 
+// rttsFrom turns a target -> RTT map into prober's report entries for the
+// other three replicas, in target order (a prober does not report itself).
 func rttsFrom(prober hotstuff.ID, rtt map[hotstuff.ID]time.Duration) []leaderrotation.TargetRTT {
 	var out []leaderrotation.TargetRTT
 	for target := hotstuff.ID(1); target <= pollingN; target++ {
@@ -85,7 +94,9 @@ func rttsFrom(prober hotstuff.ID, rtt map[hotstuff.ID]time.Duration) []leaderrot
 }
 
 // newPollingConfig builds replica id's configuration with the shared seed 42
-// and all four replicas' keys.
+// and replicas 1-4. Their keys are fresh and unused: reports are verified by
+// the separate verifier given to NewPolling, and the module reads only the
+// replica count and IDs from this configuration.
 func newPollingConfig(t *testing.T, id hotstuff.ID) *core.RuntimeConfig {
 	t.Helper()
 	cfg := core.NewRuntimeConfig(id, testutil.GenerateKey(t, crypto.NameECDSA), core.WithSharedRandomSeed(42))
@@ -513,6 +524,7 @@ func capturedEnv(t *testing.T, batches map[hotstuff.View][][]byte, verifier lead
 	return &pollingEnv{chain: chain, byView: byView, committed: committed, polling: p}, buf
 }
 
+// wantLog fails the test unless the captured log contains want.
 func wantLog(t *testing.T, buf *bytes.Buffer, want string) {
 	t.Helper()
 	if !strings.Contains(buf.String(), want) {
@@ -544,6 +556,8 @@ func TestPollingSmallViewReasonLogged(t *testing.T) {
 	wantLog(t, buf, "polling: view=2 fallback=round-robin reason=small-view")
 }
 
+// Step 1: C at view 5 is not v-L-1 = 6 for v = 10, so the reason logged is
+// not-steady.
 func TestPollingNotSteadyReasonLogged(t *testing.T) {
 	bases := newBases(t, crypto.NameECDSA, pollingN)
 	e, buf := capturedEnv(t, manilaBatches(t, bases), bases[1])
@@ -552,6 +566,8 @@ func TestPollingNotSteadyReasonLogged(t *testing.T) {
 	wantLog(t, buf, "polling: view=10 fallback=round-robin reason=not-steady")
 }
 
+// Step 4: with prober 4's report missing only replica 4 is eligible, one
+// candidate below the floor 3, so the reason logged is below-floor.
 func TestPollingBelowFloorReasonLogged(t *testing.T) {
 	bases := newBases(t, crypto.NameECDSA, pollingN)
 	var cmds [][]byte
@@ -563,6 +579,8 @@ func TestPollingBelowFloorReasonLogged(t *testing.T) {
 	wantLog(t, buf, "polling: view=10 fallback=round-robin reason=below-floor")
 }
 
+// Steps 2-5: the PoLLiNg path logs the candidate set and the pick; the
+// orchestration test and the README grep for this exact format.
 func TestPollingSteadyPathLogged(t *testing.T) {
 	bases := newBases(t, crypto.NameECDSA, pollingN)
 	e, buf := capturedEnv(t, manilaBatches(t, bases), bases[1])

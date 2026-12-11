@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
+// hotstuffID converts a plain int to a replica ID, keeping test tables short.
 func hotstuffID(n int) hotstuff.ID { return hotstuff.ID(n) }
 
 // startReplica serves the ping service for replica id and returns its address.

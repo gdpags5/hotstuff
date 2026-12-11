@@ -14,6 +14,8 @@ var t0 = time.Unix(0, 0)
 
 const maxAge = 10 * time.Second
 
+// ms builds a time.Duration (an int64 count of nanoseconds) of n
+// milliseconds, keeping the test tables readable.
 func ms(n int) time.Duration { return time.Duration(n) * time.Millisecond }
 
 // check compares a snapshot with the expected targets and RTTs.

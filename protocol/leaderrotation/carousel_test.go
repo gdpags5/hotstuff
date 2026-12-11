@@ -19,7 +19,10 @@ import (
 // and 3 (a 2f+1 quorum for n=4). Carousel picks its leader among these.
 type carouselQCSig struct{}
 
+// ToBytes returns placeholder bytes; Carousel never checks them.
 func (carouselQCSig) ToBytes() []byte { return []byte("fake") }
+
+// Participants returns the signers {1, 2, 3}, the set Carousel picks from.
 func (carouselQCSig) Participants() hotstuff.IDSet {
 	set := &crypto.Bitfield{}
 	set.Add(1)
