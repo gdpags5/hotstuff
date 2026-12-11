@@ -36,6 +36,11 @@ func (p *pingService) Ping(ctx gorums.ServerCtx, _ *pollingpb.PingRequest) (*pol
 	if err != nil {
 		return nil, err
 	}
+	// gorums runs the requests of one replica stream one at a time; Release
+	// lets the next one start now. Without it, consensus messages queued
+	// behind this ping would wait out its emulated delay too, so probing
+	// would slow consensus in emulation. The ping's own RTT is unchanged.
+	ctx.Release()
 	p.lm.Delay(p.self, peer)
 	return &pollingpb.PingReply{}, nil
 }

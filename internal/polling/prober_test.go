@@ -7,6 +7,7 @@ package polling
 import (
 	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -102,5 +103,37 @@ func TestProbeSkipsUnreachablePeer(t *testing.T) {
 		if e.Target == 4 {
 			t.Fatal(fmt.Sprintf("unexpected sample for unreachable peer: %v", e))
 		}
+	}
+}
+
+// The ping handler must release the replica stream before it sleeps the
+// emulated delay. gorums handles one stream's requests one at a time, so a
+// ping that sleeps while holding the stream would hold back the consensus
+// messages queued behind it, slowing consensus in every emulated run. Two
+// pings sent together on one stream must therefore overlap.
+func TestPingDoesNotBlockStream(t *testing.T) {
+	lm := latency.MatrixFrom([]string{"Manila", "Frankfurt"})
+	addrs := map[uint32]string{2: startReplica(t, 2, lm)}
+	p := newProber(t, lm, addrs, NewSamples(time.Minute), 5*time.Second)
+	node := p.nodes.Nodes()[0]
+	// Warm-up: the first call also sets up the connection.
+	if _, err := node.Ping(t.Context(), &pollingpb.PingRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	delay := lm.Latency(2, 1) // what the server sleeps per ping
+
+	start := time.Now()
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { // runs the function in a new goroutine and counts it
+			if _, err := node.Ping(t.Context(), &pollingpb.PingRequest{}); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+
+	if elapsed := time.Since(start); elapsed >= delay*3/2 {
+		t.Fatalf("two concurrent pings took %v, want < %v: a ping holds the stream for its %v delay", elapsed, delay*3/2, delay)
 	}
 }
