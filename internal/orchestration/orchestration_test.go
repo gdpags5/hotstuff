@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -172,9 +173,14 @@ func TestOrchestration(t *testing.T) {
 // so the test reads the replicas' debug logs (see captureReplicaLogs):
 //   - both cases must commit blocks ("EXEC" lines); with silentproposer this
 //     shows the run keeps committing with one Byzantine replica (E2 / R2.4);
+//   - both cases must log one summary line per replica, each with at least
+//     one submitted report (see checkSummaries);
 //   - the fault-free case must take the PoLLiNg path at least once, and no
 //     candidate set or PoLLiNg-chosen leader may be replica 4 (Frankfurt),
 //     whose median RTT (221.6 ms) is above the threshold 75.3 / 0.7 = 107.6 ms;
+//   - in the fault-free case PoLLiNg must choose the leader of at least half
+//     of the views from its first PoLLiNg view on (design: Testing,
+//     Steady-state check, "most views"), on every replica;
 //   - Manila, Singapore and Tokyo must each hold a fresh RTT sample for
 //     Frankfurt, so Frankfurt is excluded by the threshold, not because no
 //     one could measure it.
@@ -210,6 +216,7 @@ func TestPolling(t *testing.T) {
 				t.Fatal("no block was committed")
 			}
 			t.Logf("%d blocks committed (summed over the replicas)", n)
+			checkSummaries(t, out, tt.byzantine == nil)
 			if tt.byzantine != nil {
 				return
 			}
@@ -233,6 +240,47 @@ func TestPolling(t *testing.T) {
 // pollingLine matches the polling module's steady-state log line
 // "polling: view=V candidates=[a b c] leader=L" (protocol/leaderrotation/polling.go).
 var pollingLine = regexp.MustCompile(`polling: view=\d+ candidates=\[([0-9 ]*)\] leader=(\d+)`)
+
+// summaryLine matches the worker's per-replica summary, logged at info level
+// when a replica stops (pollingReplica.logSummary in worker.go, documented in
+// the README). Groups: 1 replica, 2 views, 3 polling, 4 first-polling-view,
+// 5 since-first-polling, 6 reports, 7 report-failures.
+var summaryLine = regexp.MustCompile(`polling: summary replica=(\d+) views=(\d+) polling=(\d+) fallback=map\[[^\]]*\] first-polling-view=(\d+) since-first-polling=(\d+) reports=(\d+) report-failures=(\d+)`)
+
+// checkSummaries asserts one summary line per replica, each with at least one
+// submitted report. With wantShare (the fault-free case) it also asserts that
+// PoLLiNg chose the leader of at least half of the views counted from the
+// first PoLLiNg view on, i.e. after the warm-up in which no report has been
+// committed yet.
+func checkSummaries(t *testing.T, out string, wantShare bool) {
+	t.Helper()
+	matches := summaryLine.FindAllStringSubmatch(out, -1)
+	if len(matches) != 4 {
+		t.Fatalf("found %d summary lines, want 4 (one per replica)", len(matches))
+	}
+	for _, m := range matches {
+		t.Log(m[0])
+		num := func(i int) int {
+			v, err := strconv.Atoi(m[i])
+			if err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+		if num(6) == 0 {
+			t.Errorf("replica %s submitted no reports", m[1])
+		}
+		if !wantShare {
+			continue
+		}
+		polling, since := num(3), num(5)
+		if since == 0 {
+			t.Errorf("replica %s never took the PoLLiNg path", m[1])
+		} else if 2*polling < since {
+			t.Errorf("replica %s: PoLLiNg chose %d of the %d views after its first PoLLiNg view, below half", m[1], polling, since)
+		}
+	}
+}
 
 // checkPollingPath asserts that the PoLLiNg path was taken at least once and
 // that Frankfurt (replica 4) never appears as a candidate or chosen leader.

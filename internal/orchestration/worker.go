@@ -229,6 +229,12 @@ func (w *Worker) createReplica(opts *orchestrationpb.ReplicaOpts) (*replica.Repl
 	if err != nil {
 		return nil, err
 	}
+	if pr, ok := w.polling[opts.HotstuffID()]; ok {
+		// Keep the module for the summary line (see logSummary). Go idiom: a
+		// type assertion x.(T) with ", ok" checks the interface's concrete
+		// type, like Java's instanceof plus cast, and never panics.
+		pr.module, _ = leaderRotation.(*leaderrotation.Polling)
+	}
 	return replica.New(
 		depsCore,
 		depsSecure,
@@ -391,10 +397,15 @@ func (w *Worker) stopReplicas(req *orchestrationpb.StopReplicaRequest) (*orchest
 		}
 		// PoLLiNg: stop probing and reporting before r.Stop closes the
 		// connections the pings use.
-		if pr, ok := w.polling[hotstuff.ID(id)]; ok {
+		pr, isPolling := w.polling[hotstuff.ID(id)]
+		if isPolling {
 			pr.stop()
 		}
 		r.Stop()
+		if isPolling {
+			// After r.Stop no more views run, so the counters are final.
+			pr.logSummary(hotstuff.ID(id))
+		}
 		res.Hashes[id] = r.GetHash()
 		res.Counts[id] = r.GetCmdCount()
 		// TODO: return test results
@@ -515,6 +526,9 @@ type pollingReplica struct {
 	cancel       context.CancelFunc // stops the prober and reporter
 	running      sync.WaitGroup     // counts the prober and reporter goroutines
 	closeClients func()             // closes the reporter's client connections
+
+	module   *leaderrotation.Polling // set by createReplica; its view counters
+	reporter *polling.Reporter       // set by start; its report counters
 }
 
 // newPollingReplica applies the defaults P = 1 s and R = 5 s, keeps samples
@@ -568,6 +582,7 @@ func (p *pollingReplica) start(self hotstuff.ID, conf map[uint32]*orchestrationp
 	}
 	prober := polling.NewProber(self, nodes, p.lm, p.samples, p.probeInterval, p.logger)
 	reporter := polling.NewReporter(self, p.signer, p.samples, submit, p.reportInterval, p.logger)
+	p.reporter = reporter
 	// context.Context carries cancellation: cancel() makes both Run loops return.
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel, p.closeClients = cancel, closeClients
@@ -589,4 +604,29 @@ func (p *pollingReplica) stop() {
 	p.cancel()
 	p.running.Wait()
 	p.closeClients()
+}
+
+// logSummary logs one info-level line with replica self's PoLLiNg counters,
+// so an experiment can report PoLLiNg's share of the views without debug
+// logs (final review I4; format documented in the README):
+//
+//	polling: summary replica=1 views=120 polling=97 fallback=map[below-floor:9 startup:1] first-polling-view=14 since-first-polling=107 reports=6 report-failures=0
+//
+// views, polling, fallback (round-robin views by reason; Go prints a map's
+// keys sorted), first-polling-view and since-first-polling come from
+// leaderrotation.PollingStats; reports and report-failures from
+// polling.ReporterStats. PoLLiNg's share after the warm-up is
+// polling / since-first-polling. A counter whose source never ran is 0.
+func (p *pollingReplica) logSummary(self hotstuff.ID) {
+	var views leaderrotation.PollingStats // zero value: all counters 0
+	if p.module != nil {
+		views = p.module.Stats()
+	}
+	var reports polling.ReporterStats
+	if p.reporter != nil {
+		reports = p.reporter.Stats()
+	}
+	p.logger.Infof("polling: summary replica=%d views=%d polling=%d fallback=%v first-polling-view=%d since-first-polling=%d reports=%d report-failures=%d",
+		self, views.Views, views.Polling, views.Fallback, views.FirstPollingView, views.SinceFirstPolling,
+		reports.Submitted, reports.Failed)
 }

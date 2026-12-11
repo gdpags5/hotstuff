@@ -7,6 +7,7 @@ package leaderrotation_test
 
 import (
 	"bytes"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -567,4 +568,42 @@ func TestPollingSteadyPathLogged(t *testing.T) {
 	e, buf := capturedEnv(t, manilaBatches(t, bases), bases[1])
 	e.at(10)
 	wantLog(t, buf, "polling: view=10 candidates=[1 2 3] leader=2")
+}
+
+// I4: Stats counts every view once, at its first GetLeader call, by how its
+// leader was chosen, and tracks the PoLLiNg share after the warm-up.
+// Repeated calls for a view (the voter, the synchronizer and the vote
+// aggregator all ask) and late calls for an older view are not counted again.
+func TestPollingStatsCountEachViewOnce(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	e := newPollingEnv(t, 1, bases[1], manilaBatches(t, bases))
+
+	e.committed.block = hotstuff.GetGenesis()
+	e.polling.GetLeader(3) // startup
+	e.polling.GetLeader(3) // same view again: not counted
+	e.at(10)               // PoLLiNg, the first PoLLiNg view
+	e.at(10)
+	e.at(11)                        // PoLLiNg
+	e.committed.block = e.byView[5] // commits stalled
+	e.polling.GetLeader(12)         // not-steady
+	e.at(13)                        // PoLLiNg
+	e.at(11)                        // older view, already counted
+
+	got := e.polling.Stats()
+	want := leaderrotation.PollingStats{
+		Views:             5, // 3, 10, 11, 12, 13
+		Polling:           3, // 10, 11, 13
+		Fallback:          map[string]int{"startup": 1, "not-steady": 1},
+		FirstPollingView:  10,
+		SinceFirstPolling: 4, // 10, 11, 12, 13
+	}
+	if got.Views != want.Views || got.Polling != want.Polling ||
+		got.FirstPollingView != want.FirstPollingView || got.SinceFirstPolling != want.SinceFirstPolling ||
+		!maps.Equal(got.Fallback, want.Fallback) {
+		t.Fatalf("Stats() = %+v, want %+v", got, want)
+	}
+	got.Fallback["startup"] = 99 // Stats returns a copy
+	if e.polling.Stats().Fallback["startup"] != 1 {
+		t.Fatal("Stats() exposes the module's own map")
+	}
 }

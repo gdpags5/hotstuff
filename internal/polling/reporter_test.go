@@ -6,8 +6,12 @@
 package polling
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +22,7 @@ import (
 	"github.com/relab/hotstuff/protocol/leaderrotation"
 	"github.com/relab/hotstuff/security/crypto"
 	"github.com/relab/hotstuff/security/crypto/keygen"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // newSigner returns replica 1's crypto.Base. Its configuration holds replica
@@ -39,12 +44,16 @@ func newSigner(t *testing.T) crypto.Base {
 	return base
 }
 
-// capture returns a submit function that records every command it is given,
-// and a pointer to the recorded list. ReportOnce calls submit synchronously,
-// so the list can be read right after ReportOnce returns.
-func capture() (func(context.Context, *clientpb.Command), *[]*clientpb.Command) {
+// capture returns a submit function that records every command it is given
+// and reports it as executed (done(nil)), and a pointer to the recorded list.
+// ReportOnce calls submit synchronously, so the list can be read right after
+// ReportOnce returns.
+func capture() (SubmitFunc, *[]*clientpb.Command) {
 	var got []*clientpb.Command
-	return func(_ context.Context, cmd *clientpb.Command) { got = append(got, cmd) }, &got
+	return func(_ context.Context, cmd *clientpb.Command, done func(error)) {
+		got = append(got, cmd)
+		done(nil)
+	}, &got
 }
 
 // decodeSeq decodes cmd as replica 1's signed report and returns its signed
@@ -162,4 +171,61 @@ func TestReportOnceSkipsWhenNoSamples(t *testing.T) {
 	if seq := decodeSeq(t, base, (*got)[0]); seq != first {
 		t.Fatalf("after an empty round, Seq = %d, want the starting Seq %d", seq, first)
 	}
+}
+
+// I4: the reporter counts the reports it submitted and those the replicas did
+// not confirm (an ExecCommand error or timeout), and logs each failure at
+// debug level. A round with nothing to report counts as neither.
+func TestReporterCountsSubmissionsAndFailures(t *testing.T) {
+	logging.SetLogLevel("debug")
+	t.Cleanup(func() { logging.SetLogLevel("info") })
+	buf := &bytes.Buffer{}
+	samples := NewSamples(time.Minute)
+	results := []error{errors.New("quorum call timed out"), nil}
+	submit := func(_ context.Context, _ *clientpb.Command, done func(error)) {
+		done(results[0])
+		results = results[1:]
+	}
+	r := NewReporter(1, newSigner(t), samples, submit, time.Second, logging.NewWithDest(buf, "test"))
+
+	r.ReportOnce(t.Context()) // no samples: nothing submitted
+	samples.Record(2, 70*time.Millisecond, time.Now())
+	r.ReportOnce(t.Context()) // fails
+	r.ReportOnce(t.Context()) // succeeds
+
+	if got, want := r.Stats(), (ReporterStats{Submitted: 2, Failed: 1}); got != want {
+		t.Errorf("Stats() = %+v, want %+v", got, want)
+	}
+	if !strings.Contains(buf.String(), "quorum call timed out") {
+		t.Errorf("the failure was not logged; log:\n%s", buf.String())
+	}
+}
+
+// I4: DialReplicaClients hands the outcome of every submission to done; with
+// no replica listening the call fails, so done gets an error, and closeFn
+// returns once the call has ended.
+func TestDialReplicaClientsReportsFailure(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	_ = lis.Close() // now nothing listens on addr
+	submit, closeFn, err := DialReplicaClients([]hotstuff.ReplicaInfo{{ID: 1, Address: addr}}, insecure.NewCredentials())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1) // buffered: done must not block
+	submit(ctx, &clientpb.Command{ClientID: 0x80000001, SequenceNumber: 1}, func(err error) { result <- err })
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("done(nil) for a command no replica received")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("done was never called")
+	}
+	closeFn()
 }

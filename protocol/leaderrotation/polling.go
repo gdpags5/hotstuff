@@ -15,6 +15,7 @@
 package leaderrotation
 
 import (
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -59,8 +60,9 @@ type Polling struct {
 	logger      logging.Logger
 	minReports  int
 
-	// mu guards the fold state below. GetLeader may be called from several
-	// goroutines (Go's lightweight threads), and Go maps are not thread-safe.
+	// mu guards the fold state and the counters below. GetLeader may be
+	// called from several goroutines (Go's lightweight threads), and Go maps
+	// are not thread-safe.
 	mu sync.Mutex
 	// newest holds, per prober, its committed report with the highest Seq.
 	newest map[hotstuff.ID]proberReport
@@ -68,6 +70,31 @@ type Polling struct {
 	// value, so a separate flag is needed).
 	folded     bool
 	lastFolded hotstuff.Hash // hash of the newest block already folded in
+	// stats counts views by how their leader was chosen (see count);
+	// lastCounted is the highest view counted so far.
+	stats       PollingStats
+	lastCounted hotstuff.View
+}
+
+// PollingStats tells how often PoLLiNg actually chose the leader, so an
+// experiment can report PoLLiNg's share of the views (final review I4). Each
+// view is counted once, at the first GetLeader call for it.
+type PollingStats struct {
+	// Views is the number of views counted.
+	Views int
+	// Polling is the number of views whose leader came from the PoLLiNg
+	// pick (Selection rule steps 2-5).
+	Polling int
+	// Fallback counts the round-robin views by reason: startup, small-view,
+	// not-steady, missing-block or below-floor (the same words as the debug
+	// log). Go idiom: a map is Java's HashMap; a reason never seen is absent.
+	Fallback map[string]int
+	// FirstPollingView is the first view led by a PoLLiNg pick, or 0 if none.
+	// The views before it are the warm-up: reports not yet committed.
+	FirstPollingView hotstuff.View
+	// SinceFirstPolling is the number of views counted from FirstPollingView
+	// on, so Polling / SinceFirstPolling is PoLLiNg's share after the warm-up.
+	SinceFirstPolling int
 }
 
 // proberReport is one prober's report as kept by fold: its signed sequence
@@ -104,12 +131,29 @@ func NewPolling(
 }
 
 // GetLeader returns the leader of view v from committed state alone, so every
-// correct replica computes the same answer (design goal 4).
+// correct replica computes the same answer (design goal 4), and counts the
+// view for Stats.
+//
+// It takes p.mu once, here, for the whole call. Go's sync.Mutex is not
+// reentrant (unlike Java's synchronized): a goroutine that locks it again
+// while holding it blocks forever. So choose, fold, entries and count never
+// lock; they rely on GetLeader holding the lock.
 func (p *Polling) GetLeader(v hotstuff.View) hotstuff.ID {
+	p.mu.Lock()
+	defer p.mu.Unlock() // defer: runs when the function returns (Java finally)
+	leader, reason := p.choose(v)
+	p.count(v, reason)
+	return leader
+}
+
+// choose applies Selection rule steps 1-5 for view v. It returns the leader
+// and the fallback reason, or "" when the PoLLiNg pick was used. The caller
+// must hold p.mu.
+func (p *Polling) choose(v hotstuff.View) (hotstuff.ID, string) {
 	n := p.config.ReplicaCount()
-	fallback := func(reason string) hotstuff.ID {
+	fallback := func(reason string) (hotstuff.ID, string) {
 		p.logger.Debugf("polling: view=%d fallback=round-robin reason=%s", v, reason)
-		return ChooseRoundRobin(v, n)
+		return ChooseRoundRobin(v, n), reason
 	}
 
 	// Step 1, steady-state check. C is the newest committed block. Every
@@ -129,9 +173,6 @@ func (p *Polling) GetLeader(v hotstuff.View) hotstuff.ID {
 	if uint64(c.View()) != uint64(v)-l-1 {
 		return fallback("not-steady") // commits stalled; no shared state
 	}
-
-	p.mu.Lock()
-	defer p.mu.Unlock() // defer: runs when the function returns (Java finally)
 
 	// Step 2, collect reports from the committed chain.
 	if !p.fold(c) {
@@ -156,7 +197,49 @@ func (p *Polling) GetLeader(v hotstuff.View) hotstuff.ID {
 		return fallback("below-floor")
 	}
 	p.logger.Debugf("polling: view=%d candidates=%v leader=%d", v, Candidates(entries, minReports), leader)
-	return leader
+	return leader, ""
+}
+
+// count records how view v's leader was chosen (reason "" = PoLLiNg pick).
+// Several modules ask for the same view's leader (the vote aggregator, the
+// synchronizer, the voter), so only the first call for a view counts. Calls
+// arrive in view order, so remembering the highest view counted is enough;
+// a call for a view at or below it is a repeat and is skipped. The caller
+// must hold p.mu.
+//
+// ponytail: a view first asked about after a higher one (not seen in
+// chained HotStuff runs) is not counted at all; an exact count would need a
+// set of counted views.
+func (p *Polling) count(v hotstuff.View, reason string) {
+	if v <= p.lastCounted {
+		return
+	}
+	p.lastCounted = v
+	p.stats.Views++
+	if reason == "" {
+		p.stats.Polling++
+		if p.stats.FirstPollingView == 0 {
+			p.stats.FirstPollingView = v
+		}
+	} else {
+		if p.stats.Fallback == nil {
+			p.stats.Fallback = make(map[string]int)
+		}
+		p.stats.Fallback[reason]++
+	}
+	if p.stats.FirstPollingView != 0 {
+		p.stats.SinceFirstPolling++
+	}
+}
+
+// Stats returns a copy of the view counters (see PollingStats). The worker
+// logs them in its per-replica summary when the replica stops.
+func (p *Polling) Stats() PollingStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.stats                        // copies the struct, but the map inside is shared...
+	s.Fallback = maps.Clone(s.Fallback) // ...so copy the map too
+	return s
 }
 
 // fold brings the newest-report map up to date with committed block c, and

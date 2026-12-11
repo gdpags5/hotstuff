@@ -17,6 +17,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/relab/gorums"
@@ -68,10 +70,36 @@ type Reporter struct {
 	self     hotstuff.ID
 	signer   leaderrotation.Signer
 	samples  *Samples
-	submit   func(context.Context, *clientpb.Command)
+	submit   SubmitFunc
 	interval time.Duration
 	logger   logging.Logger
 	nextSeq  uint64 // signed Seq of the next report
+
+	// Counters for the worker's summary line (final review I4). done runs on
+	// the submission goroutine while the worker may read them, so they are
+	// atomic integers: safe to update and read from several goroutines
+	// without a lock.
+	submitted atomic.Uint64
+	failed    atomic.Uint64
+}
+
+// SubmitFunc sends one report command to the replicas without waiting for
+// the outcome, and later calls done exactly once with the result: nil once
+// f+1 replicas have executed the command, otherwise the error (a timeout when
+// ctx ends first). DialReplicaClients builds the real one. Go idiom: a
+// function type, like a single-method Java interface.
+type SubmitFunc func(ctx context.Context, cmd *clientpb.Command, done func(error))
+
+// ReporterStats counts one reporter's reports (see Reporter.Stats).
+type ReporterStats struct {
+	// Submitted is the number of reports handed to the replicas.
+	Submitted uint64
+	// Failed is the number of those not confirmed as executed by f+1
+	// replicas within one interval R: an ExecCommand error or timeout. A
+	// timed-out report stays in the replicas' command caches and may still
+	// be committed and used later, so this counts unconfirmed reports, not
+	// lost ones. The report in flight when the replica stops counts too.
+	Failed uint64
 }
 
 // NewReporter builds the reporter for replica self. signer is the replica's
@@ -85,7 +113,7 @@ type Reporter struct {
 // fresh reports would be ignored as replays of its old ones. Starting at the
 // clock needs no stored state: one report per R never catches up with a
 // clock that advances 10^9 per second.
-func NewReporter(self hotstuff.ID, signer leaderrotation.Signer, samples *Samples, submit func(context.Context, *clientpb.Command), interval time.Duration, logger logging.Logger) *Reporter {
+func NewReporter(self hotstuff.ID, signer leaderrotation.Signer, samples *Samples, submit SubmitFunc, interval time.Duration, logger logging.Logger) *Reporter {
 	return &Reporter{
 		self:     self,
 		signer:   signer,
@@ -117,11 +145,30 @@ func (r *Reporter) ReportOnce(ctx context.Context) {
 		return
 	}
 	r.nextSeq = seq + 1
+	r.submitted.Add(1)
 	r.submit(ctx, &clientpb.Command{
 		ClientID:       newReportClientID(),
 		SequenceNumber: 1,
 		Data:           data,
-	})
+	}, func(err error) { r.recordResult(seq, err) })
+}
+
+// recordResult counts a report the replicas did not confirm and logs why at
+// debug level. A failed report is not retried: the next one, R later,
+// replaces it anyway. It runs on the submission goroutine.
+func (r *Reporter) recordResult(seq uint64, err error) {
+	if err == nil {
+		return
+	}
+	r.failed.Add(1)
+	r.logger.Debugf("polling: report seq=%d not confirmed by f+1 replicas: %v", seq, err)
+}
+
+// Stats returns the report counters. Read them after DialReplicaClients'
+// closeFn has returned to get final values; before that, a report still in
+// flight may yet be counted as failed.
+func (r *Reporter) Stats() ReporterStats {
+	return ReporterStats{Submitted: r.submitted.Load(), Failed: r.failed.Load()}
 }
 
 // Run submits a report every interval until ctx is cancelled. It blocks, so
@@ -185,12 +232,16 @@ func (q *reportQSpec) ExecCommandQF(_ *clientpb.Command, replies map[uint32]*emp
 // replicas, the way an experiment client does, and returns:
 //   - submit, which sends a command to all of them in a new goroutine and
 //     returns at once, so the reporter's loop never waits on the network;
-//     the call ends when f+1 replicas have executed the command or ctx ends;
-//   - closeFn, which closes the connections.
+//     the call ends when f+1 replicas have executed the command or ctx ends,
+//     and its outcome goes to done;
+//   - closeFn, which waits for the calls still running, then closes the
+//     connections. Call it after the last submit and after cancelling the
+//     contexts given to submit (otherwise it waits for them to time out);
+//     once it returns, done has run for every submitted command.
 //
 // creds must match the replicas' client ports: TLS in a TLS run, otherwise
 // insecure.
-func DialReplicaClients(replicas []hotstuff.ReplicaInfo, creds credentials.TransportCredentials) (submit func(context.Context, *clientpb.Command), closeFn func(), err error) {
+func DialReplicaClients(replicas []hotstuff.ReplicaInfo, creds credentials.TransportCredentials) (submit SubmitFunc, closeFn func(), err error) {
 	mgr := clientpb.NewManager(gorums.WithGrpcDialOptions(grpc.WithTransportCredentials(creds)))
 	nodes := make(map[string]uint32, len(replicas)) // address -> replica ID
 	for _, r := range replicas {
@@ -201,12 +252,18 @@ func DialReplicaClients(replicas []hotstuff.ReplicaInfo, creds credentials.Trans
 		mgr.Close()
 		return nil, nil, err
 	}
-	submit = func(ctx context.Context, cmd *clientpb.Command) {
-		go func() {
-			// The outcome is not needed: a report that is not committed is
-			// simply replaced by the next one.
-			_, _ = cfg.ExecCommand(ctx, cmd).Get()
-		}()
+	var inflight sync.WaitGroup // counts the calls still running
+	submit = func(ctx context.Context, cmd *clientpb.Command, done func(error)) {
+		// inflight.Go runs the function in a new goroutine and counts it
+		// until it returns.
+		inflight.Go(func() {
+			_, err := cfg.ExecCommand(ctx, cmd).Get()
+			done(err)
+		})
 	}
-	return submit, mgr.Close, nil
+	closeFn = func() {
+		inflight.Wait()
+		mgr.Close()
+	}
+	return submit, closeFn, nil
 }
