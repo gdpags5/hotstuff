@@ -100,6 +100,16 @@ message ReplicaOpts {
 
   // FixedTimeout specifies the fixed view duration. Default is zero. Overrides dynamic duration if set.
   google.protobuf.Duration FixedTimeout = 28;
+
+  // PoLLiNg (leader rotation "polling") only:
+  // PollingProbeInterval is P, how often the replica pings every other replica. Zero means 1s.
+  google.protobuf.Duration PollingProbeInterval = 29;
+
+  // PollingReportInterval is R, how often the replica submits its signed RTT report. Zero means 5s.
+  google.protobuf.Duration PollingReportInterval = 30;
+
+  // PollingMinReports is the least number of reports about a target before it is eligible. Zero means 2f+1.
+  uint32 PollingMinReports = 31;
 }
 
 
