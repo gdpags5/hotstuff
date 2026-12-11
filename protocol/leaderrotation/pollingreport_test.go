@@ -6,14 +6,17 @@
 package leaderrotation_test
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
 	"github.com/relab/hotstuff"
 	"github.com/relab/hotstuff/core"
+	"github.com/relab/hotstuff/internal/proto/pollingpb"
 	"github.com/relab/hotstuff/internal/testutil"
 	"github.com/relab/hotstuff/protocol/leaderrotation"
 	"github.com/relab/hotstuff/security/crypto"
+	"google.golang.org/protobuf/proto"
 )
 
 // newBases builds one crypto.Base per replica 1..n, all sharing the same
@@ -54,10 +57,18 @@ func newBases(t *testing.T, name string, n int) map[hotstuff.ID]crypto.Base {
 	return bases
 }
 
-// mustEncode encodes a report and fails the test on error.
+// mustEncode encodes a report with sequence number 1 and fails the test on
+// error.
 func mustEncode(t *testing.T, s leaderrotation.Signer, prober hotstuff.ID, rtts []leaderrotation.TargetRTT) []byte {
 	t.Helper()
-	data, err := leaderrotation.EncodeReport(s, prober, 1, rtts)
+	return mustEncodeSeq(t, s, prober, 1, rtts)
+}
+
+// mustEncodeSeq encodes a report with the given sequence number and fails the
+// test on error.
+func mustEncodeSeq(t *testing.T, s leaderrotation.Signer, prober hotstuff.ID, seq uint64, rtts []leaderrotation.TargetRTT) []byte {
+	t.Helper()
+	data, err := leaderrotation.EncodeReport(s, prober, seq, rtts)
 	if err != nil {
 		t.Fatalf("EncodeReport: %v", err)
 	}
@@ -71,15 +82,16 @@ var sampleRTTs = []leaderrotation.TargetRTT{
 }
 
 // TestReportRoundTrip: a report signed by replica 1 decodes at replica 3 with
-// the prober and entries intact, for ECDSA, EdDSA and BLS12-381.
+// the prober, sequence number and entries intact, for ECDSA, EdDSA and
+// BLS12-381.
 func TestReportRoundTrip(t *testing.T) {
 	for _, name := range []string{crypto.NameECDSA, crypto.NameEDDSA, crypto.NameBLS12} {
 		t.Run(name, func(t *testing.T) {
 			bases := newBases(t, name, 4)
-			data := mustEncode(t, bases[1], 1, sampleRTTs)
-			prober, entries, ok := leaderrotation.DecodeReport(bases[3], data)
-			if !ok || prober != 1 {
-				t.Fatalf("DecodeReport = prober %d, ok %v; want 1, true", prober, ok)
+			data := mustEncodeSeq(t, bases[1], 1, 77, sampleRTTs)
+			prober, seq, entries, ok := leaderrotation.DecodeReport(bases[3], data)
+			if !ok || prober != 1 || seq != 77 {
+				t.Fatalf("DecodeReport = prober %d, seq %d, ok %v; want 1, 77, true", prober, seq, ok)
 			}
 			want := []leaderrotation.RTTEntry{
 				{Prober: 1, Target: 2, RTT: 70 * time.Millisecond},
@@ -103,8 +115,53 @@ func TestDecodeRejectsTampering(t *testing.T) {
 	bases := newBases(t, crypto.NameECDSA, 4)
 	data := mustEncode(t, bases[1], 1, sampleRTTs)
 	data[len(data)-1] ^= 0xff
-	if _, _, ok := leaderrotation.DecodeReport(bases[3], data); ok {
+	if _, _, _, ok := leaderrotation.DecodeReport(bases[3], data); ok {
 		t.Fatal("tampered report was accepted")
+	}
+}
+
+// resign parses a signed report payload, lets edit change the parsed report,
+// and re-encodes it with the ORIGINAL signature, the way an attacker would
+// try to reuse a valid signature on altered content.
+func resign(t *testing.T, data []byte, edit func(*pollingpb.RTTReport)) []byte {
+	t.Helper()
+	body, ok := bytes.CutPrefix(data, []byte("PLNG1"))
+	if !ok {
+		t.Fatal("payload has no PLNG1 prefix")
+	}
+	report := &pollingpb.RTTReport{}
+	if err := proto.Unmarshal(body, report); err != nil {
+		t.Fatal(err)
+	}
+	edit(report)
+	out, err := proto.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append([]byte("PLNG1"), out...)
+}
+
+// TestDecodeSignatureCoversSeqAndEntries pins what the signature covers
+// (reviewers R1.1 / R1.2): changing an entry's target or RTT, or the
+// sequence number, while keeping the old signature must void the report.
+// Otherwise anyone could replay a signed report under a higher Seq, or
+// alter its RTTs, without the prober's key. The unchanged control case
+// shows the rejection comes from the signature check, not from re-encoding.
+func TestDecodeSignatureCoversSeqAndEntries(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, 4)
+	data := mustEncodeSeq(t, bases[1], 1, 5, sampleRTTs)
+	if _, _, _, ok := leaderrotation.DecodeReport(bases[3], resign(t, data, func(*pollingpb.RTTReport) {})); !ok {
+		t.Fatal("control: the re-encoded, unchanged report was rejected")
+	}
+	for name, edit := range map[string]func(*pollingpb.RTTReport){
+		"seq":    func(r *pollingpb.RTTReport) { r.Seq = 6 },
+		"rtt":    func(r *pollingpb.RTTReport) { r.Entries[0].RTTMicros = 1 },
+		"target": func(r *pollingpb.RTTReport) { r.Entries[2].Target = 1 },
+		"drop":   func(r *pollingpb.RTTReport) { r.Entries = r.Entries[:2] },
+	} {
+		if _, _, _, ok := leaderrotation.DecodeReport(bases[3], resign(t, data, edit)); ok {
+			t.Errorf("%s changed under the old signature, but the report was accepted", name)
+		}
 	}
 }
 
@@ -112,7 +169,7 @@ func TestDecodeRejectsTampering(t *testing.T) {
 func TestDecodeRejectsWrongSigner(t *testing.T) {
 	bases := newBases(t, crypto.NameECDSA, 4)
 	data := mustEncode(t, bases[2], 1, sampleRTTs)
-	if _, _, ok := leaderrotation.DecodeReport(bases[3], data); ok {
+	if _, _, _, ok := leaderrotation.DecodeReport(bases[3], data); ok {
 		t.Fatal("report signed by another replica was accepted")
 	}
 }
@@ -130,7 +187,7 @@ func TestDecodeRejectsUnknownProber(t *testing.T) {
 		t.Fatal(err)
 	}
 	data := mustEncode(t, base9, 9, sampleRTTs)
-	if _, _, ok := leaderrotation.DecodeReport(bases[1], data); ok {
+	if _, _, _, ok := leaderrotation.DecodeReport(bases[1], data); ok {
 		t.Fatal("report from a replica outside the configuration was accepted")
 	}
 }
@@ -143,7 +200,7 @@ func TestDecodeRejectsRepeatedTarget(t *testing.T) {
 		{Target: 2, RTT: 10 * time.Millisecond},
 		{Target: 2, RTT: 20 * time.Millisecond},
 	})
-	if _, _, ok := leaderrotation.DecodeReport(bases[3], data); ok {
+	if _, _, _, ok := leaderrotation.DecodeReport(bases[3], data); ok {
 		t.Fatal("report with a repeated target was accepted")
 	}
 }
@@ -157,7 +214,7 @@ func TestDecodeIgnoresNonReports(t *testing.T) {
 		[]byte("PLNG1"),
 		append([]byte("PLNG1"), 0xff, 0x00, 0x13),
 	} {
-		if _, _, ok := leaderrotation.DecodeReport(bases[3], data); ok {
+		if _, _, _, ok := leaderrotation.DecodeReport(bases[3], data); ok {
 			t.Errorf("%q was accepted as a report", data)
 		}
 	}
@@ -176,7 +233,7 @@ func TestEncodeRejectsNegativeRTT(t *testing.T) {
 func TestEncodeCapsHugeRTT(t *testing.T) {
 	bases := newBases(t, crypto.NameECDSA, 4)
 	data := mustEncode(t, bases[1], 1, []leaderrotation.TargetRTT{{Target: 2, RTT: 100 * time.Hour}})
-	_, entries, ok := leaderrotation.DecodeReport(bases[3], data)
+	_, _, entries, ok := leaderrotation.DecodeReport(bases[3], data)
 	if !ok || len(entries) != 1 {
 		t.Fatalf("decode failed: ok=%v entries=%v", ok, entries)
 	}

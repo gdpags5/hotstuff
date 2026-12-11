@@ -126,42 +126,47 @@ func EncodeReport(signer Signer, prober hotstuff.ID, seq uint64, rtts []TargetRT
 // (reviewer R1.1) so a prober cannot weight one target more than the rest.
 // An unknown prober fails inside Verify, because the key lookup uses the
 // verifier's replica configuration.
-func DecodeReport(verifier Verifier, data []byte) (prober hotstuff.ID, entries []RTTEntry, ok bool) {
+//
+// seq is the prober's signed sequence number. The signature covers it, so
+// the polling module can keep the highest-seq report per prober and ignore a
+// replayed older one (the command envelope around the payload is unsigned,
+// so its client ID and sequence number prove nothing).
+func DecodeReport(verifier Verifier, data []byte) (prober hotstuff.ID, seq uint64, entries []RTTEntry, ok bool) {
 	body, found := bytes.CutPrefix(data, reportPrefix)
 	if !found {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
 	report := &pollingpb.RTTReport{}
 	if err := proto.Unmarshal(body, report); err != nil {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
 	if report.GetSignature() == nil {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
 	sig := hotstuffpb.QuorumSignatureFromProto(report.GetSignature())
 	if sig == nil {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
 
 	prober = hotstuff.ID(report.GetProber())
 	signers := sig.Participants()
 	if signers.Len() != 1 || !signers.Contains(prober) {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
 
 	msg, err := signedBytes(report)
 	if err != nil {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
 	if err := verifier.Verify(sig, msg); err != nil {
-		return 0, nil, false
+		return 0, 0, nil, false
 	}
 
 	seen := make(map[hotstuff.ID]struct{}, len(report.GetEntries()))
 	for _, m := range report.GetEntries() {
 		target := hotstuff.ID(m.GetTarget())
 		if _, dup := seen[target]; dup {
-			return 0, nil, false
+			return 0, 0, nil, false
 		}
 		seen[target] = struct{}{}
 		entries = append(entries, RTTEntry{
@@ -170,5 +175,5 @@ func DecodeReport(verifier Verifier, data []byte) (prober hotstuff.ID, entries [
 			RTT:    time.Duration(m.GetRTTMicros()) * time.Microsecond,
 		})
 	}
-	return prober, entries, true
+	return prober, report.GetSeq(), entries, true
 }

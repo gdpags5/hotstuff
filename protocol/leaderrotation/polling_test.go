@@ -212,24 +212,71 @@ func TestPollingCaptureFallsBackToRoundRobin(t *testing.T) {
 	}
 }
 
-// Step 2: the newest report per prober wins. Block 3 swaps the near and far
-// replicas, so after it commits replica 1 is far and must never lead.
+// Step 2: each prober's newest report (highest Seq) wins. Block 3 swaps the
+// near and far replicas under Seq 2, so after it commits replica 1 is far and
+// must never lead.
 func TestPollingNewestReportWins(t *testing.T) {
 	bases := newBases(t, crypto.NameECDSA, pollingN)
-	batches := manilaBatches(t, bases)
-	swapped := map[hotstuff.ID]time.Duration{
-		1: 221600 * time.Microsecond,
-		2: 75300 * time.Microsecond,
-		3: 75300 * time.Microsecond,
-		4: 69300 * time.Microsecond,
-	}
+	batches := manilaBatches(t, bases) // Seq 1
 	for p := hotstuff.ID(1); p <= pollingN; p++ {
-		batches[3] = append(batches[3], mustEncode(t, bases[p], p, rttsFrom(p, swapped)))
+		batches[3] = append(batches[3], mustEncodeSeq(t, bases[p], p, 2, rttsFrom(p, swappedRTTs)))
 	}
 	e := newPollingEnv(t, 1, bases[1], batches)
 	for v := hotstuff.View(8); v <= 40; v++ {
 		if got := e.at(v); got == 1 {
 			t.Fatalf("GetLeader(%d) = 1, but its newest reports say it is far", v)
+		}
+	}
+}
+
+// swappedRTTs is the Manila scenario with replicas 1 and 4 swapped: replica 1
+// is now the far one.
+var swappedRTTs = map[hotstuff.ID]time.Duration{
+	1: 221600 * time.Microsecond,
+	2: 75300 * time.Microsecond,
+	3: 75300 * time.Microsecond,
+	4: 69300 * time.Microsecond,
+}
+
+// Step 2 (reviewer R1.1, I1): a replayed report cannot roll a prober back.
+// Block 1 carries the Manila reports (Seq 1), block 3 the swapped ones
+// (Seq 2, replica 1 far), and block 5 replays the old Seq-1 reports, as any
+// client or a Byzantine leader could, since the signature is still valid.
+// The highest Seq per prober counts, not the latest block, so replica 1 must
+// stay excluded after block 5 commits.
+func TestPollingReplayedOlderReportIgnored(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	batches := map[hotstuff.View][][]byte{}
+	for p := hotstuff.ID(1); p <= pollingN; p++ {
+		old := mustEncodeSeq(t, bases[p], p, 1, manilaRTTs(p))
+		batches[1] = append(batches[1], old)
+		batches[3] = append(batches[3], mustEncodeSeq(t, bases[p], p, 2, rttsFrom(p, swappedRTTs)))
+		batches[5] = append(batches[5], old) // the replay
+	}
+	e := newPollingEnv(t, 1, bases[1], batches)
+	for v := hotstuff.View(10); v <= 60; v++ { // C = v-L-1 >= 6, past the replay
+		if got := e.at(v); got == 1 {
+			t.Fatalf("GetLeader(%d) = 1: the replayed Seq-1 reports overrode the newer Seq-2 ones", v)
+		}
+	}
+}
+
+// Step 2: within one block, too, the higher Seq wins whatever the command
+// order, and a report with the same Seq as the stored one is ignored.
+func TestPollingHigherSeqWinsWithinBlock(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	batches := map[hotstuff.View][][]byte{}
+	for p := hotstuff.ID(1); p <= pollingN; p++ {
+		batches[1] = append(batches[1],
+			mustEncodeSeq(t, bases[p], p, 7, rttsFrom(p, swappedRTTs)),
+			mustEncodeSeq(t, bases[p], p, 3, manilaRTTs(p)), // older, later in the block
+			mustEncodeSeq(t, bases[p], p, 7, manilaRTTs(p)), // same Seq, different content
+		)
+	}
+	e := newPollingEnv(t, 1, bases[1], batches)
+	for v := hotstuff.View(5); v <= 60; v++ {
+		if got := e.at(v); got == 1 {
+			t.Fatalf("GetLeader(%d) = 1: a lower or equal Seq replaced the Seq-7 report", v)
 		}
 	}
 }

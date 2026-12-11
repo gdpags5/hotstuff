@@ -3,7 +3,8 @@
 // (docs/superpowers/specs/2026-12-11-polling-hotstuff-design.md in the
 // blockchain-polling repo) and wires steps 3-5 (pollingselect.go) to the
 // committed chain: it collects the signed RTT reports that committed blocks
-// carry, keeps the newest per prober, and asks Select for the leader.
+// carry, keeps each prober's newest (highest signed Seq) report, and asks
+// Select for the leader.
 //
 // It only picks WHO leads a view. Agreement, commit and view change are still
 // chained HotStuff's, so its safety proof applies unchanged (reviewers E1 /
@@ -61,12 +62,19 @@ type Polling struct {
 	// mu guards the fold state below. GetLeader may be called from several
 	// goroutines (Go's lightweight threads), and Go maps are not thread-safe.
 	mu sync.Mutex
-	// newest holds, per prober, the entries of its newest committed report.
-	newest map[hotstuff.ID][]RTTEntry
+	// newest holds, per prober, its committed report with the highest Seq.
+	newest map[hotstuff.ID]proberReport
 	// folded is true once lastFolded is meaningful (a zero Hash is a valid
 	// value, so a separate flag is needed).
 	folded     bool
 	lastFolded hotstuff.Hash // hash of the newest block already folded in
+}
+
+// proberReport is one prober's report as kept by fold: its signed sequence
+// number and its entries.
+type proberReport struct {
+	seq     uint64
+	entries []RTTEntry
 }
 
 // NewPolling creates the module. chainLength is the consensus chain length L
@@ -91,7 +99,7 @@ func NewPolling(
 		verifier:    verifier,
 		logger:      logger,
 		minReports:  opts.MinReports,
-		newest:      make(map[hotstuff.ID][]RTTEntry),
+		newest:      make(map[hotstuff.ID]proberReport),
 	}
 }
 
@@ -184,15 +192,30 @@ func (p *Polling) fold(c *hotstuff.Block) bool {
 	if !reached {
 		clear(p.newest) // refold from genesis
 	}
-	slices.Reverse(pending) // oldest first, so later blocks overwrite earlier
+	slices.Reverse(pending) // oldest first, the order the chain committed them
 	for _, b := range pending {
 		for _, cmd := range b.Commands().GetCommands() {
 			// DecodeReport rejects everything that is not a valid, correctly
 			// signed report, so ordinary client commands are skipped silently.
-			// Within a block a later command overwrites an earlier one.
-			if prober, entries, ok := DecodeReport(p.verifier, cmd.GetData()); ok {
-				p.newest[prober] = entries
+			prober, seq, entries, ok := DecodeReport(p.verifier, cmd.GetData())
+			if !ok {
+				continue
 			}
+			// Keep the report with the highest signed Seq per prober, not the
+			// one in the latest block (reviewer R1.1). The command envelope is
+			// unsigned, so anyone can resubmit an old signed report, and a
+			// Byzantine leader can put one in its block; ordering by block
+			// would let that replay roll the prober back. A Seq equal to the
+			// stored one is ignored too, so the first committed report with a
+			// given Seq wins. The result depends only on the committed bytes,
+			// so every correct replica keeps the same reports. A Byzantine
+			// prober that signs a huge Seq only freezes its own report.
+			// Go idiom: a missing map key yields the zero value, so a prober
+			// seen for the first time reads as seq 0 (has is false).
+			if old, has := p.newest[prober]; has && seq <= old.seq {
+				continue
+			}
+			p.newest[prober] = proberReport{seq: seq, entries: entries}
 		}
 	}
 	p.folded, p.lastFolded = true, c.Hash()
@@ -209,7 +232,7 @@ func (p *Polling) entries() []RTTEntry {
 	slices.Sort(probers)
 	var all []RTTEntry
 	for _, id := range probers {
-		all = append(all, p.newest[id]...)
+		all = append(all, p.newest[id].entries...)
 	}
 	return all
 }

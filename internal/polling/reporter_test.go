@@ -47,15 +47,30 @@ func capture() (func(context.Context, *clientpb.Command), *[]*clientpb.Command) 
 	return func(_ context.Context, cmd *clientpb.Command) { got = append(got, cmd) }, &got
 }
 
-// One report carries the median RTT to peer 2, decodes as replica 1's signed
-// report, and uses client ID 0x80000001; the second report gets the next
-// sequence number so the replicas' duplicate filter does not drop it.
+// decodeSeq decodes cmd as replica 1's signed report and returns its signed
+// sequence number, failing the test if the report does not verify.
+func decodeSeq(t *testing.T, v leaderrotation.Verifier, cmd *clientpb.Command) uint64 {
+	t.Helper()
+	_, seq, _, ok := leaderrotation.DecodeReport(v, cmd.GetData())
+	if !ok {
+		t.Fatal("DecodeReport rejected the report")
+	}
+	return seq
+}
+
+// One report carries the median RTT to peer 2 and decodes as replica 1's
+// signed report. Its signed Seq starts at the reporter's creation time in
+// nanoseconds, so a restarted replica (a new Reporter) continues above every
+// Seq it signed before and its reports are not mistaken for replays (I1); the
+// second report gets the next Seq.
 func TestReportOnceSubmitsSignedReport(t *testing.T) {
 	base := newSigner(t)
 	samples := NewSamples(time.Minute)
 	samples.Record(2, 70*time.Millisecond, time.Now())
 	submit, got := capture()
+	before := uint64(time.Now().UnixNano())
 	r := NewReporter(1, base, samples, submit, time.Second, logging.New("test"))
+	after := uint64(time.Now().UnixNano())
 
 	r.ReportOnce(t.Context())
 
@@ -66,15 +81,18 @@ func TestReportOnceSubmitsSignedReport(t *testing.T) {
 	if cmd.GetClientID() != 0x80000001 {
 		t.Errorf("ClientID = %#x, want 0x80000001", cmd.GetClientID())
 	}
-	if cmd.GetSequenceNumber() != 1 {
-		t.Errorf("SequenceNumber = %d, want 1", cmd.GetSequenceNumber())
-	}
-	prober, entries, ok := leaderrotation.DecodeReport(base, cmd.GetData())
+	prober, seq1, entries, ok := leaderrotation.DecodeReport(base, cmd.GetData())
 	if !ok {
 		t.Fatal("DecodeReport rejected the report")
 	}
 	if prober != 1 {
 		t.Errorf("prober = %d, want 1", prober)
+	}
+	if seq1 < before || seq1 > after {
+		t.Errorf("first Seq = %d, want the creation time in ns, within [%d, %d]", seq1, before, after)
+	}
+	if cmd.GetSequenceNumber() != seq1 {
+		t.Errorf("SequenceNumber = %d, want the signed Seq %d", cmd.GetSequenceNumber(), seq1)
 	}
 	want := []leaderrotation.RTTEntry{{Prober: 1, Target: 2, RTT: 70 * time.Millisecond}}
 	if !slices.Equal(entries, want) {
@@ -86,17 +104,20 @@ func TestReportOnceSubmitsSignedReport(t *testing.T) {
 	if len(*got) != 2 {
 		t.Fatalf("submitted %d commands, want 2", len(*got))
 	}
-	if seq := (*got)[1].GetSequenceNumber(); seq != 2 {
-		t.Errorf("second SequenceNumber = %d, want 2", seq)
+	if seq2 := decodeSeq(t, base, (*got)[1]); seq2 != seq1+1 {
+		t.Errorf("second Seq = %d, want %d", seq2, seq1+1)
 	}
 }
 
 // With no fresh samples there is nothing to report: submit is never called,
-// and no sequence number is used up, so the first real report is still 1.
+// and no sequence number is used up, so the first real report still carries
+// the starting Seq.
 func TestReportOnceSkipsWhenNoSamples(t *testing.T) {
+	base := newSigner(t)
 	samples := NewSamples(time.Minute)
 	submit, got := capture()
-	r := NewReporter(1, newSigner(t), samples, submit, time.Second, logging.New("test"))
+	r := NewReporter(1, base, samples, submit, time.Second, logging.New("test"))
+	first := r.nextSeq
 
 	r.ReportOnce(t.Context())
 
@@ -107,7 +128,10 @@ func TestReportOnceSkipsWhenNoSamples(t *testing.T) {
 	samples.Record(2, 70*time.Millisecond, time.Now())
 	r.ReportOnce(t.Context())
 
-	if len(*got) != 1 || (*got)[0].GetSequenceNumber() != 1 {
-		t.Fatalf("after an empty round, got %v, want one command with SequenceNumber 1", *got)
+	if len(*got) != 1 {
+		t.Fatalf("after an empty round, submitted %d commands, want 1", len(*got))
+	}
+	if seq := decodeSeq(t, base, (*got)[0]); seq != first {
+		t.Fatalf("after an empty round, Seq = %d, want the starting Seq %d", seq, first)
 	}
 }

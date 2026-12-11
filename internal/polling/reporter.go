@@ -45,21 +45,36 @@ type Reporter struct {
 	submit   func(context.Context, *clientpb.Command)
 	interval time.Duration
 	logger   logging.Logger
-	seq      uint64 // sequence number of the last submitted report; 0 = none yet
+	nextSeq  uint64 // signed Seq of the next report
 }
 
 // NewReporter builds the reporter for replica self. signer is the replica's
 // crypto.Base (it has the Sign method leaderrotation.Signer asks for), submit
 // sends a command to the replicas without blocking (see DialReplicaClients),
 // and interval is R, the time between reports.
+//
+// The first report's signed Seq is the current time in nanoseconds since
+// 1970. Every replica keeps only the highest-Seq report per prober (reviewer
+// R1.1), so a replica that restarts must not start again at a low Seq, or its
+// fresh reports would be ignored as replays of its old ones. Starting at the
+// clock needs no stored state: one report per R never catches up with a
+// clock that advances 10^9 per second.
 func NewReporter(self hotstuff.ID, signer leaderrotation.Signer, samples *Samples, submit func(context.Context, *clientpb.Command), interval time.Duration, logger logging.Logger) *Reporter {
-	return &Reporter{self: self, signer: signer, samples: samples, submit: submit, interval: interval, logger: logger}
+	return &Reporter{
+		self:     self,
+		signer:   signer,
+		samples:  samples,
+		submit:   submit,
+		interval: interval,
+		logger:   logger,
+		nextSeq:  uint64(time.Now().UnixNano()),
+	}
 }
 
 // ReportOnce signs the current snapshot of the samples and submits it as one
-// command. The command's sequence number is also the report's Seq; it starts
-// at 1 and grows by one per submitted report. With no fresh sample there is
-// nothing to say: nothing is submitted and no sequence number is used up.
+// command. The command's sequence number is also the report's Seq; it grows
+// by one per submitted report. With no fresh sample there is nothing to say:
+// nothing is submitted and no sequence number is used up.
 // ctx (a context.Context, which carries cancellation and a deadline across
 // calls) bounds the submission; Run gives each report one interval.
 func (r *Reporter) ReportOnce(ctx context.Context) {
@@ -67,14 +82,14 @@ func (r *Reporter) ReportOnce(ctx context.Context) {
 	if len(rtts) == 0 {
 		return
 	}
-	seq := r.seq + 1
+	seq := r.nextSeq
 	// Go returns an error as an extra result instead of throwing an exception.
 	data, err := leaderrotation.EncodeReport(r.signer, r.self, seq, rtts)
 	if err != nil {
 		r.logger.Warnf("polling: cannot encode RTT report: %v", err)
 		return
 	}
-	r.seq = seq
+	r.nextSeq = seq + 1
 	r.submit(ctx, &clientpb.Command{
 		ClientID:       ReporterClientID(r.self),
 		SequenceNumber: seq,
