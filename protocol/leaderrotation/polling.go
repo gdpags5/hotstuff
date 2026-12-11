@@ -250,6 +250,13 @@ func (p *Polling) Stats() PollingStats {
 // folds only the blocks in between, oldest first. If the walk reaches genesis
 // without meeting the last folded block, the old state does not belong to
 // this chain, so everything is refolded from scratch.
+//
+// Stated limitation (final review M6): reports never expire here. A prober
+// that crashes keeps its last committed report, which goes on counting
+// toward minReports for the targets it listed. That helps liveness (the
+// live replicas it measured stay eligible) at the price of a stale opinion
+// that the median absorbs. A crashed TARGET still drops out: the live
+// probers stop listing it within 2R (design: Measurement).
 func (p *Polling) fold(c *hotstuff.Block) bool {
 	genesis := hotstuff.GetGenesis().Hash()
 	var pending []*hotstuff.Block // newest first while walking
