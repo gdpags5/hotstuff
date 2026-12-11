@@ -198,7 +198,7 @@ func (p *Polling) fold(c *hotstuff.Block) bool {
 			// DecodeReport rejects everything that is not a valid, correctly
 			// signed report, so ordinary client commands are skipped silently.
 			prober, seq, entries, ok := DecodeReport(p.verifier, cmd.GetData())
-			if !ok {
+			if !ok || !p.validTargets(prober, entries) {
 				continue
 			}
 			// Keep the report with the highest signed Seq per prober, not the
@@ -219,6 +219,31 @@ func (p *Polling) fold(c *hotstuff.Block) bool {
 		}
 	}
 	p.folded, p.lastFolded = true, c.Hash()
+	return true
+}
+
+// validTargets reports whether a decoded report may count at all (reviewer
+// R1.1, final review I3). The whole report is void, as if never committed,
+// if it lists more than n-1 targets, or if any target is the prober itself
+// or not a replica of the configuration. Without this, a prober could make
+// replicas that do not exist eligible (with a low minReports they then led
+// views), and a huge entry list would slow every GetLeader. With distinct
+// targets (the codec voids repeats) the first two rules already imply the
+// n-1 bound; the length check is a cheap guard that runs before the loop.
+// n is read now, at fold time, because the module is built before the
+// replicas join the configuration.
+func (p *Polling) validTargets(prober hotstuff.ID, entries []RTTEntry) bool {
+	if len(entries) > p.config.ReplicaCount()-1 {
+		return false
+	}
+	for _, e := range entries {
+		if e.Target == prober {
+			return false
+		}
+		if _, ok := p.config.ReplicaInfo(e.Target); !ok {
+			return false
+		}
+	}
 	return true
 }
 

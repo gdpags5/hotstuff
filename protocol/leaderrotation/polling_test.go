@@ -98,31 +98,45 @@ func newPollingConfig(t *testing.T, id hotstuff.ID) *core.RuntimeConfig {
 // the commands that block carries (other blocks are empty).
 func buildChain(batches map[hotstuff.View][][]byte) (fakeChain, map[hotstuff.View]*hotstuff.Block) {
 	chain := fakeChain{}
-	byView := map[hotstuff.View]*hotstuff.Block{}
 	genesis := hotstuff.GetGenesis()
 	chain[genesis.Hash()] = genesis
-	parent := genesis
-	for v := hotstuff.View(1); v <= 60; v++ {
+	return chain, extendChain(chain, genesis, 1, batches)
+}
+
+// extendChain adds blocks at views parent.View()+1 .. 60 on top of parent,
+// stores them in chain and returns them by view. proposer goes into every
+// block, so two branches built from the same parent with different
+// proposers have different hashes (a fork).
+func extendChain(chain fakeChain, parent *hotstuff.Block, proposer hotstuff.ID, batches map[hotstuff.View][][]byte) map[hotstuff.View]*hotstuff.Block {
+	byView := map[hotstuff.View]*hotstuff.Block{}
+	for v := parent.View() + 1; v <= 60; v++ {
 		batch := &clientpb.Batch{}
 		for i, data := range batches[v] {
 			batch.Commands = append(batch.Commands, &clientpb.Command{ClientID: 1, SequenceNumber: uint64(i + 1), Data: data})
 		}
 		qc := hotstuff.NewQuorumCert(fakeQCSig{}, v-1, parent.Hash())
-		b := hotstuff.NewBlock(parent.Hash(), qc, batch, v, 1)
+		b := hotstuff.NewBlock(parent.Hash(), qc, batch, v, proposer)
 		chain[b.Hash()] = b
 		byView[v] = b
 		parent = b
 	}
-	return chain, byView
+	return byView
 }
 
-// newPollingEnv wires a Polling instance (as replica id) over the chain.
+// newPollingEnv wires a Polling instance (as replica id, default options)
+// over the chain.
 func newPollingEnv(t *testing.T, id hotstuff.ID, verifier leaderrotation.Verifier, batches map[hotstuff.View][][]byte) *pollingEnv {
+	t.Helper()
+	return newPollingEnvWith(t, id, verifier, batches, leaderrotation.PollingOptions{})
+}
+
+// newPollingEnvWith is newPollingEnv with explicit module options.
+func newPollingEnvWith(t *testing.T, id hotstuff.ID, verifier leaderrotation.Verifier, batches map[hotstuff.View][][]byte, opts leaderrotation.PollingOptions) *pollingEnv {
 	t.Helper()
 	chain, byView := buildChain(batches)
 	committed := &fakeCommitted{block: hotstuff.GetGenesis()}
 	p := leaderrotation.NewPolling(pollingL, chain, committed, newPollingConfig(t, id), verifier,
-		logging.New("polling-test"), leaderrotation.PollingOptions{})
+		logging.New("polling-test"), opts)
 	return &pollingEnv{chain: chain, byView: byView, committed: committed, polling: p}
 }
 
@@ -278,6 +292,128 @@ func TestPollingHigherSeqWinsWithinBlock(t *testing.T) {
 		if got := e.at(v); got == 1 {
 			t.Fatalf("GetLeader(%d) = 1: a lower or equal Seq replaced the Seq-7 report", v)
 		}
+	}
+}
+
+// Step 2 (reviewer R1.1, I3): a report that names a target outside the
+// configuration, names its own prober, or lists more than n-1 targets is
+// void as a whole, so the prober's previous valid report keeps counting.
+// Block 1 holds the four Manila reports (Seq 1); block 3 holds prober 4's
+// invalid Seq-2 report. Had it been accepted, prober 4's opinion of 1, 2
+// and 3 would be gone, leaving them 2 reports each (below the default
+// minReports 3), and the module would fall back to round-robin. Voided, the
+// leaders must equal those of the Manila chain without block 3.
+func TestPollingVoidsInvalidReports(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	baseline := newPollingEnv(t, 1, bases[1], manilaBatches(t, bases))
+	want := map[hotstuff.View]hotstuff.ID{}
+	for v := hotstuff.View(10); v <= 60; v++ {
+		want[v] = baseline.at(v)
+	}
+	ms := time.Millisecond
+	for name, rtts := range map[string][]leaderrotation.TargetRTT{
+		"target not a replica": {{Target: 9, RTT: ms}},
+		"target is the prober": {{Target: 4, RTT: ms}},
+		"more than n-1 targets": {
+			{Target: 9, RTT: ms}, {Target: 10, RTT: ms}, {Target: 11, RTT: ms}, {Target: 12, RTT: ms},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			batches := manilaBatches(t, bases)
+			batches[3] = [][]byte{mustEncodeSeq(t, bases[4], 4, 2, rtts)}
+			e := newPollingEnv(t, 1, bases[1], batches)
+			for v := hotstuff.View(10); v <= 60; v++ {
+				if got := e.at(v); got != want[v] {
+					t.Fatalf("GetLeader(%d) = %d, want %d: the invalid report was not voided", v, got, want[v])
+				}
+			}
+		})
+	}
+}
+
+// I3, the review's scratch case: with minReports 1, one prober listing the
+// non-existent replicas 98 and 99 as fast must not make them leaders.
+func TestPollingNonReplicaTargetsCannotLead(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	batches := manilaBatches(t, bases)
+	fake := append(manilaRTTs(4),
+		leaderrotation.TargetRTT{Target: 98, RTT: time.Millisecond},
+		leaderrotation.TargetRTT{Target: 99, RTT: time.Millisecond})
+	batches[3] = [][]byte{mustEncodeSeq(t, bases[4], 4, 2, fake)}
+	e := newPollingEnvWith(t, 1, bases[1], batches, leaderrotation.PollingOptions{MinReports: 1})
+	for v := hotstuff.View(10); v <= 60; v++ {
+		if got := e.at(v); got > pollingN {
+			t.Fatalf("GetLeader(%d) = %d, a replica that does not exist", v, got)
+		}
+	}
+}
+
+// Step 2, incremental fold: jumping from C at view 1 to C at view 8 in one
+// call (as when GetLeader is not called for some views) must give the same
+// state as folding block by block. Block 6 carries the swapped reports
+// (Seq 2) and block 7 a conflicting report with the same Seq 2; only the
+// first committed one may count, so a jump that folded block 7 before
+// block 6 would differ.
+func TestPollingFoldJumpEqualsStepwise(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	batches := manilaBatches(t, bases)
+	for p := hotstuff.ID(1); p <= pollingN; p++ {
+		batches[6] = append(batches[6], mustEncodeSeq(t, bases[p], p, 2, rttsFrom(p, swappedRTTs)))
+		batches[7] = append(batches[7], mustEncodeSeq(t, bases[p], p, 2, manilaRTTs(p)))
+	}
+	jump := newPollingEnv(t, 1, bases[1], batches)
+	step := newPollingEnv(t, 1, bases[1], batches)
+	jump.at(5) // C = block 1
+	for v := hotstuff.View(5); v < 12; v++ {
+		step.at(v)
+	}
+	for v := hotstuff.View(12); v <= 60; v++ { // the first call jumps C from block 1 to block 8
+		a, b := jump.at(v), step.at(v)
+		if a != b {
+			t.Fatalf("GetLeader(%d): jump %d, block by block %d", v, a, b)
+		}
+		if a == 1 {
+			t.Fatalf("GetLeader(%d) = 1: the Seq-2 swap in block 6 was lost", v)
+		}
+	}
+}
+
+// Step 2, refold: if C moves to a block whose ancestry does not contain the
+// last folded block, the walk reaches genesis and the state is rebuilt from
+// that branch alone, deterministically (no map-order chance involved).
+// Committed blocks never fork in HotStuff, but the module must not keep
+// reports from a branch it no longer follows. The main branch carries the
+// swapped reports with Seq 2; the fork (from block 2, other proposer) only
+// the Manila reports with Seq 1. Without the rebuild the stale Seq-2 reports
+// would win, so the module must agree with a fresh instance that only ever
+// saw the fork.
+func TestPollingRefoldOnOtherBranch(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	mainBatches := map[hotstuff.View][][]byte{}
+	forkBatches := map[hotstuff.View][][]byte{}
+	for p := hotstuff.ID(1); p <= pollingN; p++ {
+		mainBatches[3] = append(mainBatches[3], mustEncodeSeq(t, bases[p], p, 2, rttsFrom(p, swappedRTTs)))
+		forkBatches[4] = append(forkBatches[4], mustEncodeSeq(t, bases[p], p, 1, manilaRTTs(p)))
+	}
+	moved := newPollingEnv(t, 1, bases[1], mainBatches)
+	for v := hotstuff.View(8); v <= 12; v++ {
+		moved.at(v) // fold the main branch up to block 8
+	}
+	moved.byView = extendChain(moved.chain, moved.byView[2], 2, forkBatches)
+
+	fresh := newPollingEnv(t, 1, bases[1], nil)
+	fresh.byView = extendChain(fresh.chain, fresh.byView[2], 2, forkBatches)
+
+	led1 := false
+	for v := hotstuff.View(9); v <= 60; v++ { // C = fork block 5 .. 56
+		a, b := moved.at(v), fresh.at(v)
+		if a != b {
+			t.Fatalf("GetLeader(%d): after moving branch %d, fresh instance %d", v, a, b)
+		}
+		led1 = led1 || a == 1
+	}
+	if !led1 {
+		t.Fatal("replica 1 never led on the fork, so the test cannot tell the branches apart")
 	}
 }
 
