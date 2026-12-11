@@ -49,7 +49,14 @@ func (c *Carousel) GetLeader(round hotstuff.View) hotstuff.ID {
 		return ChooseRoundRobin(round, c.config.ReplicaCount())
 	}
 
-	if commitHead.View() != round-hotstuff.View(c.chainLength) {
+	// Steady-state check. Every caller of GetLeader(round) runs before view
+	// round's own commit, so the newest commit is at round-L-1, not round-L
+	// as upstream checked; the old test never held and Carousel stayed
+	// round-robin forever. See the PoLLiNg design doc, Constraints: "Upstream
+	// Carousel is effectively round-robin". Views are unsigned, so guard
+	// BEFORE subtracting or round-L-1 would wrap around to a huge number.
+	l := hotstuff.View(c.chainLength)
+	if round < l+2 || commitHead.View() != round-l-1 {
 		c.logger.Debugf("fallback to round-robin (view=%d, commitHead=%d)", round, commitHead.View())
 		return ChooseRoundRobin(round, c.config.ReplicaCount())
 	}
