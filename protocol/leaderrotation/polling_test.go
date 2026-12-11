@@ -6,6 +6,8 @@
 package leaderrotation_test
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 	"time"
 
@@ -281,4 +283,105 @@ func TestPollingMissingBlockFallsBack(t *testing.T) {
 	if got := e.at(10); got != 2 {
 		t.Fatalf("after restoring the block GetLeader(10) = %d, want 2", got)
 	}
+}
+
+// Production order (reviewer R1.1): the module is built BEFORE the replicas
+// join the configuration, so ReplicaCount() is 0 at construction. The default
+// minReports must still be 2f+1 at selection time, so the capture case falls
+// back to round-robin instead of electing the lone eligible replica 4.
+func TestPollingDefaultMinReportsResolvedAfterConstruction(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	var cmds [][]byte
+	for p := hotstuff.ID(1); p <= 3; p++ {
+		cmds = append(cmds, mustEncode(t, bases[p], p, manilaRTTs(p)))
+	}
+	chain, byView := buildChain(map[hotstuff.View][][]byte{1: cmds})
+	cfg := core.NewRuntimeConfig(1, testutil.GenerateKey(t, crypto.NameECDSA), core.WithSharedRandomSeed(42))
+	committed := &fakeCommitted{}
+	p := leaderrotation.NewPolling(pollingL, chain, committed, cfg, bases[1],
+		logging.New("polling-test"), leaderrotation.PollingOptions{})
+	for i := hotstuff.ID(1); i <= pollingN; i++ { // replicas join after construction
+		cfg.AddReplica(&hotstuff.ReplicaInfo{ID: i, PubKey: testutil.GenerateKey(t, crypto.NameECDSA).Public()})
+	}
+	committed.block = byView[6]
+	if got := p.GetLeader(10); got != 3 {
+		t.Fatalf("GetLeader(10) = %d, want round-robin 3", got)
+	}
+}
+
+// logCapture builds a Debug-level logger writing to a buffer, so tests can
+// assert on the exact log lines (Task 7 greps for them).
+func logCapture(t *testing.T) (logging.Logger, *bytes.Buffer) {
+	t.Helper()
+	logging.SetLogLevel("debug")
+	buf := &bytes.Buffer{}
+	return logging.NewWithDest(buf, "polling-test"), buf
+}
+
+// capturedEnv is like newPollingEnv but with a capturing logger.
+func capturedEnv(t *testing.T, batches map[hotstuff.View][][]byte, verifier leaderrotation.Verifier) (*pollingEnv, *bytes.Buffer) {
+	t.Helper()
+	logger, buf := logCapture(t)
+	chain, byView := buildChain(batches)
+	committed := &fakeCommitted{block: hotstuff.GetGenesis()}
+	p := leaderrotation.NewPolling(pollingL, chain, committed, newPollingConfig(t, 1), verifier,
+		logger, leaderrotation.PollingOptions{})
+	return &pollingEnv{chain: chain, byView: byView, committed: committed, polling: p}, buf
+}
+
+func wantLog(t *testing.T, buf *bytes.Buffer, want string) {
+	t.Helper()
+	if !strings.Contains(buf.String(), want) {
+		t.Fatalf("log missing %q; got:\n%s", want, buf.String())
+	}
+}
+
+// Step 1 reached for real: a block whose QC carries no signature (as the
+// first block in production does) is a start-up commit. Also asserts the
+// fallback reason, which genesis-as-C cannot show (genesis is "not-steady").
+func TestPollingStartupReasonLogged(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	e, buf := capturedEnv(t, manilaBatches(t, bases), bases[1])
+	genesis := hotstuff.GetGenesis()
+	unsigned := hotstuff.NewBlock(genesis.Hash(), hotstuff.NewQuorumCert(nil, 0, genesis.Hash()), &clientpb.Batch{}, 1, 1)
+	e.committed.block = unsigned
+	if got := e.polling.GetLeader(5); got != 2 { // RR(5, 4) = 2
+		t.Fatalf("GetLeader(5) = %d, want 2", got)
+	}
+	wantLog(t, buf, "polling: view=5 fallback=round-robin reason=startup")
+}
+
+// Underflow guard: with C at view 1 and v = 2, v-L-1 would wrap around.
+func TestPollingSmallViewReasonLogged(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	e, buf := capturedEnv(t, manilaBatches(t, bases), bases[1])
+	e.committed.block = e.byView[1]
+	e.polling.GetLeader(2)
+	wantLog(t, buf, "polling: view=2 fallback=round-robin reason=small-view")
+}
+
+func TestPollingNotSteadyReasonLogged(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	e, buf := capturedEnv(t, manilaBatches(t, bases), bases[1])
+	e.committed.block = e.byView[5]
+	e.polling.GetLeader(10)
+	wantLog(t, buf, "polling: view=10 fallback=round-robin reason=not-steady")
+}
+
+func TestPollingBelowFloorReasonLogged(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	var cmds [][]byte
+	for p := hotstuff.ID(1); p <= 3; p++ {
+		cmds = append(cmds, mustEncode(t, bases[p], p, manilaRTTs(p)))
+	}
+	e, buf := capturedEnv(t, map[hotstuff.View][][]byte{1: cmds}, bases[1])
+	e.at(10)
+	wantLog(t, buf, "polling: view=10 fallback=round-robin reason=below-floor")
+}
+
+func TestPollingSteadyPathLogged(t *testing.T) {
+	bases := newBases(t, crypto.NameECDSA, pollingN)
+	e, buf := capturedEnv(t, manilaBatches(t, bases), bases[1])
+	e.at(10)
+	wantLog(t, buf, "polling: view=10 candidates=[1 2 3] leader=2")
 }

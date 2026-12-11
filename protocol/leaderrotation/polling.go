@@ -70,7 +70,7 @@ type Polling struct {
 }
 
 // NewPolling creates the module. chainLength is the consensus chain length L
-// (3 for chained HotStuff). A MinReports of zero or less selects the default.
+// (3 for chained HotStuff). A MinReports of zero or less selects the default 2f+1, resolved per call.
 func NewPolling(
 	chainLength int,
 	blocks BlockSource,
@@ -80,12 +80,9 @@ func NewPolling(
 	logger logging.Logger,
 	opts PollingOptions,
 ) *Polling {
-	minReports := opts.MinReports
-	if minReports <= 0 {
-		// Default 2f+1 with f = floor((n-1)/3): the median of 2f+1 reports
-		// lies within the honest values (reviewer R1.1).
-		minReports = 2*hotstuff.NumFaulty(config.ReplicaCount()) + 1
-	}
+	// Do not read config here: in production the module is built before the
+	// replicas are added to the configuration, so ReplicaCount() is still 0.
+	// The default (opts.MinReports <= 0) is resolved in GetLeader.
 	return &Polling{
 		chainLength: chainLength,
 		blocks:      blocks,
@@ -93,7 +90,7 @@ func NewPolling(
 		config:      config,
 		verifier:    verifier,
 		logger:      logger,
-		minReports:  minReports,
+		minReports:  opts.MinReports,
 		newest:      make(map[hotstuff.ID][]RTTEntry),
 	}
 }
@@ -139,11 +136,18 @@ func (p *Polling) GetLeader(v hotstuff.View) hotstuff.ID {
 	// keeps honest replicas a majority of the candidates.
 	seed := strconv.FormatInt(p.config.SharedRandomSeed(), 10)
 	floor := 2*hotstuff.NumFaulty(n) + 1
-	leader, ok := Select(seed, v, entries, p.minReports, floor)
+	// Default minReports is 2f+1 with f = floor((n-1)/3): the median of 2f+1
+	// reports lies within the honest values (reviewer R1.1). Resolved here,
+	// from the same n as the floor, because n is only known after start-up.
+	minReports := p.minReports
+	if minReports <= 0 {
+		minReports = floor
+	}
+	leader, ok := Select(seed, v, entries, minReports, floor)
 	if !ok {
 		return fallback("below-floor")
 	}
-	p.logger.Debugf("polling: view=%d candidates=%v leader=%d", v, Candidates(entries, p.minReports), leader)
+	p.logger.Debugf("polling: view=%d candidates=%v leader=%d", v, Candidates(entries, minReports), leader)
 	return leader
 }
 
