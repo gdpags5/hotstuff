@@ -1,0 +1,170 @@
+// reporter.go publishes this replica's RTT measurements. Every R it signs a
+// snapshot of the samples into a report (leaderrotation.EncodeReport) and
+// submits it as an ordinary client command to every replica's client port, so
+// whichever replica leads next puts it in a block. Once committed, every
+// replica decodes and verifies it in the polling leader-rotation module.
+//
+// The report travels like any other command, so agreement on it comes from
+// chained HotStuff (E1 / R2.1). It is signed with the replica's own key, so
+// no replica can submit a report for another (R1.2).
+//
+// Design: Components 4 (Reporter), Measurement ("Every R the reporter submits
+// one report").
+
+package polling
+
+import (
+	"context"
+	"time"
+
+	"github.com/relab/gorums"
+	"github.com/relab/hotstuff"
+	"github.com/relab/hotstuff/core/logging"
+	"github.com/relab/hotstuff/internal/proto/clientpb"
+	"github.com/relab/hotstuff/protocol/leaderrotation"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/protobuf/types/known/emptypb"
+)
+
+// ReporterClientID is the client ID under which replica self submits its
+// reports. Replicas drop a command whose sequence number is not above the
+// last one executed for its client ID, so the reporter needs an ID of its
+// own. Experiment clients are numbered 1, 2, ..., so setting the top bit
+// keeps the two ranges apart.
+func ReporterClientID(self hotstuff.ID) uint32 {
+	return 0x80000000 | uint32(self)
+}
+
+// Reporter periodically submits this replica's signed RTT report.
+// It is not safe for concurrent use: Run calls ReportOnce from one goroutine.
+type Reporter struct {
+	self     hotstuff.ID
+	signer   leaderrotation.Signer
+	samples  *Samples
+	submit   func(context.Context, *clientpb.Command)
+	interval time.Duration
+	logger   logging.Logger
+	seq      uint64 // sequence number of the last submitted report; 0 = none yet
+}
+
+// NewReporter builds the reporter for replica self. signer is the replica's
+// crypto.Base (it has the Sign method leaderrotation.Signer asks for), submit
+// sends a command to the replicas without blocking (see DialReplicaClients),
+// and interval is R, the time between reports.
+func NewReporter(self hotstuff.ID, signer leaderrotation.Signer, samples *Samples, submit func(context.Context, *clientpb.Command), interval time.Duration, logger logging.Logger) *Reporter {
+	return &Reporter{self: self, signer: signer, samples: samples, submit: submit, interval: interval, logger: logger}
+}
+
+// ReportOnce signs the current snapshot of the samples and submits it as one
+// command. The command's sequence number is also the report's Seq; it starts
+// at 1 and grows by one per submitted report. With no fresh sample there is
+// nothing to say: nothing is submitted and no sequence number is used up.
+// ctx (a context.Context, which carries cancellation and a deadline across
+// calls) bounds the submission; Run gives each report one interval.
+func (r *Reporter) ReportOnce(ctx context.Context) {
+	rtts := r.samples.Snapshot(time.Now())
+	if len(rtts) == 0 {
+		return
+	}
+	seq := r.seq + 1
+	// Go returns an error as an extra result instead of throwing an exception.
+	data, err := leaderrotation.EncodeReport(r.signer, r.self, seq, rtts)
+	if err != nil {
+		r.logger.Warnf("polling: cannot encode RTT report: %v", err)
+		return
+	}
+	r.seq = seq
+	r.submit(ctx, &clientpb.Command{
+		ClientID:       ReporterClientID(r.self),
+		SequenceNumber: seq,
+		Data:           data,
+	})
+}
+
+// Run submits a report every interval until ctx is cancelled. It blocks, so
+// callers start it in its own goroutine (a lightweight thread). The first
+// report waits one interval, giving the prober time to collect samples.
+// ctx.Done() and ticker.C are channels: ctx.Done() is closed on cancellation,
+// and the ticker delivers a value every interval.
+//
+// Each submission gets its own context that times out after one interval, so
+// a report the replicas never answer is abandoned before the next one is sent
+// and unanswered calls cannot pile up. cancel holds the previous report's
+// cancel function (calling a context.CancelFunc ends the context and releases
+// its timer); it is called at the next tick and when Run returns.
+func (r *Reporter) Run(ctx context.Context) {
+	ticker := time.NewTicker(r.interval)
+	// defer runs ticker.Stop when Run returns, like a finally block.
+	defer ticker.Stop()
+	cancel := context.CancelFunc(func() {}) // nothing to cancel before the first report
+	for {
+		select { // like a switch over channel events: whichever happens first wins
+		case <-ctx.Done():
+			cancel()
+			return
+		case <-ticker.C:
+			cancel()
+			cancel = r.reportWithin(ctx, r.interval)
+		}
+	}
+}
+
+// reportWithin runs ReportOnce with a context that ends after d, and returns
+// that context's cancel function for the caller to call later. It must not be
+// called here: the submission runs in the background and would be aborted.
+func (r *Reporter) reportWithin(ctx context.Context, d time.Duration) context.CancelFunc {
+	reportCtx, cancel := context.WithTimeout(ctx, d)
+	r.ReportOnce(reportCtx)
+	return cancel
+}
+
+// reportQSpec is the quorum specification for report submissions: like the
+// experiment client's, a report counts as accepted once f+1 replicas have
+// executed it, since at least one of them is correct.
+type reportQSpec struct {
+	faulty int
+}
+
+// reportQSpec satisfies clientpb.QuorumSpec implicitly (Go has no
+// "implements"); this line makes the compiler check it.
+var _ clientpb.QuorumSpec = (*reportQSpec)(nil)
+
+// ExecCommandQF accepts f+1 replies. The bool result says whether enough
+// replies have arrived; this is how gorums quorum functions signal "done".
+func (q *reportQSpec) ExecCommandQF(_ *clientpb.Command, replies map[uint32]*emptypb.Empty) (*emptypb.Empty, bool) {
+	if len(replies) < q.faulty+1 {
+		return nil, false
+	}
+	return &emptypb.Empty{}, true
+}
+
+// DialReplicaClients connects to the client port of every replica in
+// replicas, the way an experiment client does, and returns:
+//   - submit, which sends a command to all of them in a new goroutine and
+//     returns at once, so the reporter's loop never waits on the network;
+//     the call ends when f+1 replicas have executed the command or ctx ends;
+//   - closeFn, which closes the connections.
+//
+// creds must match the replicas' client ports: TLS in a TLS run, otherwise
+// insecure.
+func DialReplicaClients(replicas []hotstuff.ReplicaInfo, creds credentials.TransportCredentials) (submit func(context.Context, *clientpb.Command), closeFn func(), err error) {
+	mgr := clientpb.NewManager(gorums.WithGrpcDialOptions(grpc.WithTransportCredentials(creds)))
+	nodes := make(map[string]uint32, len(replicas)) // address -> replica ID
+	for _, r := range replicas {
+		nodes[r.Address] = uint32(r.ID)
+	}
+	cfg, err := mgr.NewConfiguration(&reportQSpec{faulty: hotstuff.NumFaulty(len(replicas))}, gorums.WithNodeMap(nodes))
+	if err != nil {
+		mgr.Close()
+		return nil, nil, err
+	}
+	submit = func(ctx context.Context, cmd *clientpb.Command) {
+		go func() {
+			// The outcome is not needed: a report that is not committed is
+			// simply replaced by the next one.
+			_, _ = cfg.ExecCommand(ctx, cmd).Get()
+		}()
+	}
+	return submit, mgr.Close, nil
+}
