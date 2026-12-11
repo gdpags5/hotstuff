@@ -15,6 +15,8 @@ package polling
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"time"
 
 	"github.com/relab/gorums"
@@ -27,13 +29,37 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-// ReporterClientID is the client ID under which replica self submits its
-// reports. Replicas drop a command whose sequence number is not above the
-// last one executed for its client ID, so the reporter needs an ID of its
-// own. Experiment clients are numbered 1, 2, ..., so setting the top bit
-// keeps the two ranges apart.
-func ReporterClientID(self hotstuff.ID) uint32 {
-	return 0x80000000 | uint32(self)
+// newReportClientID returns a fresh, unpredictable client ID for one report
+// command: the top bit set, so it never equals an experiment client's ID
+// (1, 2, ...), and 31 random bits from crypto/rand.
+//
+// Why a new random ID per report (final review I2): every replica's command
+// cache remembers, per client ID, the highest sequence number already
+// proposed and drops any command at or below it (clientpb.CommandCache,
+// consensus.Proposer.markProposed). The command envelope is not signed, so
+// with a predictable ID (say 0x80000000 | replica ID) and growing sequence
+// numbers, ONE command {victim's ID, SequenceNumber 2^64-1} from anyone would
+// make every replica drop all of the victim's later reports. That would
+// break the defence in the design's Byzantine table, row "Leader censors
+// reports from its block": reports stay in every replica's command cache
+// until proposed, so a later honest leader includes them. With an ID nobody
+// can guess in advance and SequenceNumber 1, no command can pre-empt a report
+// that has not been sent yet; at most a replica that has seen a report can
+// race that single report, and the next one uses a new ID. Which report is
+// newest is decided by the signed Seq inside the payload, not by the
+// envelope (I1).
+//
+// ponytail: each report leaves one entry in every replica's per-client
+// sequence-number maps (command cache and client server): n new entries per
+// R, about 23,000 per hour at n = 32 and R = 5 s, roughly a megabyte. Fine for
+// experiment runs; a long-lived deployment would need those maps to forget
+// old client IDs.
+func newReportClientID() uint32 {
+	var b [4]byte
+	// crypto/rand.Read never returns an error (since Go 1.24 it aborts the
+	// program instead), so the error result can be ignored.
+	_, _ = rand.Read(b[:])
+	return 0x80000000 | binary.BigEndian.Uint32(b[:])
 }
 
 // Reporter periodically submits this replica's signed RTT report.
@@ -72,9 +98,10 @@ func NewReporter(self hotstuff.ID, signer leaderrotation.Signer, samples *Sample
 }
 
 // ReportOnce signs the current snapshot of the samples and submits it as one
-// command. The command's sequence number is also the report's Seq; it grows
-// by one per submitted report. With no fresh sample there is nothing to say:
-// nothing is submitted and no sequence number is used up.
+// command under a fresh client ID with sequence number 1 (see
+// newReportClientID). The report's signed Seq grows by one per submitted
+// report. With no fresh sample there is nothing to say: nothing is submitted
+// and no Seq is used up.
 // ctx (a context.Context, which carries cancellation and a deadline across
 // calls) bounds the submission; Run gives each report one interval.
 func (r *Reporter) ReportOnce(ctx context.Context) {
@@ -91,8 +118,8 @@ func (r *Reporter) ReportOnce(ctx context.Context) {
 	}
 	r.nextSeq = seq + 1
 	r.submit(ctx, &clientpb.Command{
-		ClientID:       ReporterClientID(r.self),
-		SequenceNumber: seq,
+		ClientID:       newReportClientID(),
+		SequenceNumber: 1,
 		Data:           data,
 	})
 }

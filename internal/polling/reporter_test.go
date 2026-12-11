@@ -1,6 +1,6 @@
 // reporter_test.go checks that the reporter turns the RTT samples into a signed
-// client command with the reporter client ID and increasing sequence numbers,
-// and that it submits nothing while it has nothing to report.
+// client command with a fresh client ID and an increasing signed Seq, and that
+// it submits nothing while it has nothing to report.
 // Design: Components 4 (Reporter), Measurement.
 
 package polling
@@ -78,9 +78,6 @@ func TestReportOnceSubmitsSignedReport(t *testing.T) {
 		t.Fatalf("submitted %d commands, want 1", len(*got))
 	}
 	cmd := (*got)[0]
-	if cmd.GetClientID() != 0x80000001 {
-		t.Errorf("ClientID = %#x, want 0x80000001", cmd.GetClientID())
-	}
 	prober, seq1, entries, ok := leaderrotation.DecodeReport(base, cmd.GetData())
 	if !ok {
 		t.Fatal("DecodeReport rejected the report")
@@ -90,9 +87,6 @@ func TestReportOnceSubmitsSignedReport(t *testing.T) {
 	}
 	if seq1 < before || seq1 > after {
 		t.Errorf("first Seq = %d, want the creation time in ns, within [%d, %d]", seq1, before, after)
-	}
-	if cmd.GetSequenceNumber() != seq1 {
-		t.Errorf("SequenceNumber = %d, want the signed Seq %d", cmd.GetSequenceNumber(), seq1)
 	}
 	want := []leaderrotation.RTTEntry{{Prober: 1, Target: 2, RTT: 70 * time.Millisecond}}
 	if !slices.Equal(entries, want) {
@@ -106,6 +100,40 @@ func TestReportOnceSubmitsSignedReport(t *testing.T) {
 	}
 	if seq2 := decodeSeq(t, base, (*got)[1]); seq2 != seq1+1 {
 		t.Errorf("second Seq = %d, want %d", seq2, seq1+1)
+	}
+}
+
+// I2: every report command carries a fresh, unpredictable client ID with the
+// top bit set (apart from the experiment clients' 1, 2, ...) and sequence
+// number 1, so no command sent in advance can make the replicas' command
+// caches drop a later report as a duplicate.
+func TestReportCommandsUseFreshClientIDs(t *testing.T) {
+	samples := NewSamples(time.Minute)
+	samples.Record(2, 70*time.Millisecond, time.Now())
+	submit, got := capture()
+	r := NewReporter(1, newSigner(t), samples, submit, time.Second, logging.New("test"))
+
+	const reports = 20
+	for range reports {
+		r.ReportOnce(t.Context())
+	}
+
+	if len(*got) != reports {
+		t.Fatalf("submitted %d commands, want %d", len(*got), reports)
+	}
+	seen := make(map[uint32]bool)
+	for i, cmd := range *got {
+		id := cmd.GetClientID()
+		if id&0x80000000 == 0 {
+			t.Errorf("command %d: ClientID %#x lacks the top bit", i, id)
+		}
+		if seen[id] {
+			t.Errorf("command %d: ClientID %#x reused", i, id)
+		}
+		seen[id] = true
+		if cmd.GetSequenceNumber() != 1 {
+			t.Errorf("command %d: SequenceNumber = %d, want 1", i, cmd.GetSequenceNumber())
+		}
 	}
 }
 
