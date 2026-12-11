@@ -9,6 +9,7 @@ import (
 
 	"cuelang.org/go/cue"
 	"cuelang.org/go/cue/cuecontext"
+	"github.com/relab/hotstuff/internal/polling"
 )
 
 //go:embed schema.cue
@@ -85,5 +86,22 @@ func decodeConfig(elem, schema cue.Value, base *ExperimentConfig) (*ExperimentCo
 	if err := unified.Decode(ec); err != nil {
 		return nil, err
 	}
+	if err := ec.validatePolling(); err != nil {
+		return nil, err
+	}
 	return ec, nil
+}
+
+// validatePolling checks the PoLLiNg rule the schema cannot express, because
+// it needs the defaults: the probe interval P must be below twice the report
+// interval R (final review M5). Samples expire after 2R (design:
+// Measurement), so with P >= 2R a peer's only sample can expire before the
+// next probe, and the peer drops out of the reports between probes. The
+// schema (schema.cue) already bounds each value on its own.
+func (c *ExperimentConfig) validatePolling() error {
+	p, r := polling.Intervals(c.PollingProbeInterval, c.PollingReportInterval)
+	if p >= 2*r {
+		return fmt.Errorf("pollingProbeInterval (%v) must be less than twice pollingReportInterval (2 x %v), defaults applied: samples expire after 2R, so slower probing leaves peers out of the RTT reports", p, r)
+	}
+	return nil
 }

@@ -502,13 +502,6 @@ func getConfiguration(conf map[uint32]*orchestrationpb.ReplicaInfo, client bool)
 	return replicas, nil
 }
 
-// Defaults for PoLLiNg's probe interval P and report interval R when the
-// options leave them zero (design: Measurement).
-const (
-	defaultPollingProbeInterval  = time.Second
-	defaultPollingReportInterval = 5 * time.Second
-)
-
 // pollingReplica is what one replica's PoLLiNg prober and reporter need
 // (design: Components 3-4). leaderrotation.New gets no sender or client
 // ports, so the worker runs them beside the replica (design: Constraints).
@@ -531,19 +524,16 @@ type pollingReplica struct {
 	reporter *polling.Reporter       // set by start; its report counters
 }
 
-// newPollingReplica applies the defaults P = 1 s and R = 5 s, keeps samples
-// for 2R (so a crashed peer drops out of every report, E2 / R2.4), and picks
-// the credentials for the client ports the way experiment clients do: TLS
-// with the experiment's CA when TLS is on, otherwise insecure.
+// newPollingReplica applies the defaults P = 1 s and R = 5 s
+// (polling.Intervals), keeps samples for 2R (so a crashed peer drops out of
+// every report, E2 / R2.4), and picks the credentials for the client ports
+// the way experiment clients do: TLS with the experiment's CA when TLS is
+// on, otherwise insecure.
 func newPollingReplica(opts *orchestrationpb.ReplicaOpts, sender *network.GorumsSender, base crypto.Base, logger logging.Logger) *pollingReplica {
-	probe := opts.GetPollingProbeInterval().AsDuration() // nil-safe: a missing value reads as 0
-	if probe <= 0 {
-		probe = defaultPollingProbeInterval
-	}
-	report := opts.GetPollingReportInterval().AsDuration()
-	if report <= 0 {
-		report = defaultPollingReportInterval
-	}
+	probe, report := polling.Intervals(
+		opts.GetPollingProbeInterval().AsDuration(), // nil-safe: a missing value reads as 0
+		opts.GetPollingReportInterval().AsDuration(),
+	)
 	creds := insecure.NewCredentials()
 	if opts.GetUseTLS() {
 		rootCAs := x509.NewCertPool()

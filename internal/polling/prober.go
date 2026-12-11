@@ -18,6 +18,29 @@ import (
 	"github.com/relab/hotstuff/internal/proto/pollingpb"
 )
 
+// DefaultProbeInterval and DefaultReportInterval are P and R when the
+// configuration leaves them zero (design: Measurement: P = 1 s, R = 5 s).
+// time.Duration is an int64 count of nanoseconds; these are typed constants.
+const (
+	DefaultProbeInterval  = time.Second
+	DefaultReportInterval = 5 * time.Second
+)
+
+// Intervals returns the probe interval P and report interval R to use, with
+// the defaults applied to values that are zero (unset) or negative. Both the
+// worker (which runs the prober and reporter) and the config loader (which
+// checks P < 2R) call it, so they always agree on the effective values. Go
+// idiom: a function can return several values.
+func Intervals(probe, report time.Duration) (time.Duration, time.Duration) {
+	if probe <= 0 {
+		probe = DefaultProbeInterval
+	}
+	if report <= 0 {
+		report = DefaultReportInterval
+	}
+	return probe, report
+}
+
 // Prober pings every other replica and records the measured RTTs.
 type Prober struct {
 	self     hotstuff.ID
