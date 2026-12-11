@@ -156,6 +156,35 @@ func TestOrchestration(t *testing.T) {
 	}
 }
 
+// TestPolling runs PoLLiNg leader rotation end to end on four replicas with
+// emulated locations (design: Testing, Integration): replicas probe each
+// other, submit signed RTT reports as client commands, and pick leaders from
+// the committed reports. The silentproposer case checks that the run keeps
+// committing with one Byzantine replica (reviewer E2 / R2.4). The test only
+// asserts that the experiment completes with matching command hashes.
+func TestPolling(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping slow test in short mode")
+	}
+	tests := []struct {
+		byzantine map[string][]uint32
+	}{
+		{byzantine: nil},
+		{byzantine: map[string][]uint32{"silentproposer": {1}}},
+	}
+	for _, tt := range tests {
+		t.Run(test.Name("byzantine", tt.byzantine), func(t *testing.T) {
+			cfg := makeCfg(4, 2, rules.NameChainedHotStuff, crypto.NameECDSA, leaderrotation.NamePolling, tt.byzantine, 0, false, comm.NameClique)
+			cfg.Locations = []string{"Manila", "Singapore", "Tokyo", "Frankfurt"}
+			// Shorter than the 1 s / 5 s defaults so several reports are
+			// committed within the 5 s run.
+			cfg.PollingProbeInterval = 200 * time.Millisecond
+			cfg.PollingReportInterval = time.Second
+			run(t, cfg)
+		})
+	}
+}
+
 func TestDeployment(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping slow test in short mode")

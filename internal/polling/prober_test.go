@@ -17,7 +17,6 @@ import (
 	"github.com/relab/hotstuff/core/logging"
 	"github.com/relab/hotstuff/internal/latency"
 	"github.com/relab/hotstuff/internal/proto/pollingpb"
-	"github.com/relab/hotstuff/internal/testutil"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
@@ -26,9 +25,15 @@ import (
 func hotstuffID(n int) hotstuff.ID { return hotstuff.ID(n) }
 
 // startReplica serves the ping service for replica id and returns its address.
+// It opens the listener itself rather than via internal/testutil: testutil
+// imports the server package, which imports this package, and Go forbids
+// that import cycle in a package's own tests.
 func startReplica(t *testing.T, id hotstuff.ID, lm latency.Matrix) string {
 	t.Helper()
-	lis := testutil.CreateTCPListener(t)
+	lis, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv := gorums.NewServer()
 	RegisterService(srv, id, core.NewRuntimeConfig(id, nil), lm)
 	go func() { _ = srv.Serve(lis) }() // Serve blocks, so run it in a goroutine

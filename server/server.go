@@ -15,6 +15,7 @@ import (
 	"github.com/relab/gorums"
 	"github.com/relab/hotstuff"
 	"github.com/relab/hotstuff/internal/latency"
+	"github.com/relab/hotstuff/internal/polling"
 	"github.com/relab/hotstuff/internal/proto/hotstuffpb"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -61,6 +62,12 @@ func NewServer(
 	if config.HasKauriTree() {
 		logger.Debug("Kauripb: Service registered.")
 		kauri.RegisterService(eventLoop, srv.gorumsSrv)
+	}
+	if options.polling {
+		// PoLLiNg pings travel over the replica connections, so they see the
+		// same (emulated) delay as consensus messages; srv.lm adds that delay.
+		logger.Debug("Pollingpb: Service registered.")
+		polling.RegisterService(srv.gorumsSrv, srv.id, config, srv.lm)
 	}
 	hotstuffpb.RegisterConsensusServer(srv.gorumsSrv, &serviceImpl{srv})
 	return srv

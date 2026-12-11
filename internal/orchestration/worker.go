@@ -1,6 +1,7 @@
 package orchestration
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/relab/hotstuff"
@@ -16,7 +18,9 @@ import (
 	"github.com/relab/hotstuff/core/eventloop"
 	"github.com/relab/hotstuff/core/logging"
 	"github.com/relab/hotstuff/internal/latency"
+	"github.com/relab/hotstuff/internal/polling"
 	"github.com/relab/hotstuff/internal/proto/orchestrationpb"
+	"github.com/relab/hotstuff/internal/proto/pollingpb"
 	"github.com/relab/hotstuff/internal/protostream"
 	"github.com/relab/hotstuff/internal/tree"
 	"github.com/relab/hotstuff/metrics"
@@ -54,6 +58,9 @@ type Worker struct {
 
 	replicas map[hotstuff.ID]*replica.Replica
 	clients  map[client.ID]*client.Client
+	// polling holds the PoLLiNg prober/reporter state of each replica that
+	// uses the "polling" leader rotation; other replicas have no entry.
+	polling map[hotstuff.ID]*pollingReplica
 }
 
 // Run runs the worker until it receives a command to quit.
@@ -102,6 +109,7 @@ func NewWorker(send *protostream.Writer, recv *protostream.Reader, dl metrics.Lo
 		measurementInterval: measurementInterval,
 		replicas:            make(map[hotstuff.ID]*replica.Replica),
 		clients:             make(map[client.ID]*client.Client),
+		polling:             make(map[hotstuff.ID]*pollingReplica),
 	}
 }
 
@@ -203,6 +211,12 @@ func (w *Worker) createReplica(opts *orchestrationpb.ReplicaOpts) (*replica.Repl
 	if err != nil {
 		return nil, err
 	}
+	if opts.GetLeaderRotation() == leaderrotation.NamePolling {
+		// PoLLiNg: the replica server must answer pings, and startReplicas
+		// later needs the sender, key and samples to run the prober/reporter.
+		w.polling[opts.HotstuffID()] = newPollingReplica(opts, sender, base, depsCore.Logger())
+		replicaOpts = append(replicaOpts, replica.WithServerOptions(server.WithPolling()))
+	}
 	depsSecure := wiring.NewSecurity(
 		depsCore.EventLoop(),
 		depsCore.Logger(),
@@ -283,7 +297,8 @@ func initConsensusModules(
 		opts.GetLeaderRotation(),
 		consensusRules.ChainLength(),
 		base, // crypto.Base verifies the signed RTT reports (polling only)
-		leaderrotation.PollingOptions{},
+		// 0 lets the polling module use its 2f+1 default; other modules ignore it.
+		leaderrotation.PollingOptions{MinReports: int(opts.GetPollingMinReports())},
 	)
 	if err != nil {
 		return nil, nil, nil, nil, nil, err
@@ -349,6 +364,12 @@ func (w *Worker) startReplicas(req *orchestrationpb.StartReplicaRequest) (*orche
 		if err != nil {
 			return nil, err
 		}
+		// PoLLiNg: the prober pings over the connections Connect just made.
+		if pr, ok := w.polling[id]; ok {
+			if err := pr.start(id, req.GetConfiguration()); err != nil {
+				return nil, err
+			}
+		}
 
 		defer func(id hotstuff.ID) {
 			w.metricsLogger.Log(&types.StartEvent{Event: types.NewReplicaEvent(id, time.Now())})
@@ -367,6 +388,11 @@ func (w *Worker) stopReplicas(req *orchestrationpb.StopReplicaRequest) (*orchest
 		r, ok := w.replicas[hotstuff.ID(id)]
 		if !ok {
 			return nil, status.Errorf(codes.NotFound, "The replica with id %d was not found.", id)
+		}
+		// PoLLiNg: stop probing and reporting before r.Stop closes the
+		// connections the pings use.
+		if pr, ok := w.polling[hotstuff.ID(id)]; ok {
+			pr.stop()
 		}
 		r.Stop()
 		res.Hashes[id] = r.GetHash()
@@ -463,4 +489,104 @@ func getConfiguration(conf map[uint32]*orchestrationpb.ReplicaInfo, client bool)
 		})
 	}
 	return replicas, nil
+}
+
+// Defaults for PoLLiNg's probe interval P and report interval R when the
+// options leave them zero (design: Measurement).
+const (
+	defaultPollingProbeInterval  = time.Second
+	defaultPollingReportInterval = 5 * time.Second
+)
+
+// pollingReplica is what one replica's PoLLiNg prober and reporter need
+// (design: Components 3-4). leaderrotation.New gets no sender or client
+// ports, so the worker runs them beside the replica (design: Constraints).
+// createReplica fills the first group of fields; start sets the rest.
+type pollingReplica struct {
+	sender         *network.GorumsSender            // its replica connections carry the pings
+	signer         crypto.Base                      // signs reports with the replica's own key (R1.2)
+	lm             latency.Matrix                   // emulated delays, for the return leg of each ping
+	samples        *polling.Samples                 // written by the prober, read by the reporter
+	probeInterval  time.Duration                    // P
+	reportInterval time.Duration                    // R
+	clientCreds    credentials.TransportCredentials // for the replicas' client ports
+	logger         logging.Logger
+
+	cancel       context.CancelFunc // stops the prober and reporter
+	running      sync.WaitGroup     // counts the prober and reporter goroutines
+	closeClients func()             // closes the reporter's client connections
+}
+
+// newPollingReplica applies the defaults P = 1 s and R = 5 s, keeps samples
+// for 2R (so a crashed peer drops out of every report, E2 / R2.4), and picks
+// the credentials for the client ports the way experiment clients do: TLS
+// with the experiment's CA when TLS is on, otherwise insecure.
+func newPollingReplica(opts *orchestrationpb.ReplicaOpts, sender *network.GorumsSender, base crypto.Base, logger logging.Logger) *pollingReplica {
+	probe := opts.GetPollingProbeInterval().AsDuration() // nil-safe: a missing value reads as 0
+	if probe <= 0 {
+		probe = defaultPollingProbeInterval
+	}
+	report := opts.GetPollingReportInterval().AsDuration()
+	if report <= 0 {
+		report = defaultPollingReportInterval
+	}
+	creds := insecure.NewCredentials()
+	if opts.GetUseTLS() {
+		rootCAs := x509.NewCertPool()
+		rootCAs.AppendCertsFromPEM(opts.GetCertificateAuthority())
+		creds = credentials.NewClientTLSFromCert(rootCAs, "")
+	}
+	return &pollingReplica{
+		sender:         sender,
+		signer:         base,
+		lm:             latency.MatrixFrom(opts.GetLocations()),
+		samples:        polling.NewSamples(2 * report),
+		probeInterval:  probe,
+		reportInterval: report,
+		clientCreds:    creds,
+		logger:         logger,
+	}
+}
+
+// start launches the prober and the reporter of replica self. It must run
+// after replica.Connect: the prober reuses the sender's replica connections
+// through a pollingpb view of them (as Kauri does with kauripb), so pings see
+// the same delays as consensus messages. The reporter dials every replica's
+// client port from conf, like an experiment client.
+func (p *pollingReplica) start(self hotstuff.ID, conf map[uint32]*orchestrationpb.ReplicaInfo) error {
+	nodes, err := pollingpb.ConfigurationFromRaw(p.sender.GorumsConfig(), nil)
+	if err != nil {
+		return err
+	}
+	clients, err := getConfiguration(conf, true)
+	if err != nil {
+		return err
+	}
+	submit, closeClients, err := polling.DialReplicaClients(clients, p.clientCreds)
+	if err != nil {
+		return err
+	}
+	prober := polling.NewProber(self, nodes, p.lm, p.samples, p.probeInterval, p.logger)
+	reporter := polling.NewReporter(self, p.signer, p.samples, submit, p.reportInterval, p.logger)
+	// context.Context carries cancellation: cancel() makes both Run loops return.
+	ctx, cancel := context.WithCancel(context.Background())
+	p.cancel, p.closeClients = cancel, closeClients
+	// Each Run blocks until ctx is cancelled, so each gets its own goroutine
+	// (a lightweight thread); running.Go also counts it so stop can wait.
+	p.running.Go(func() { prober.Run(ctx) })
+	p.running.Go(func() { reporter.Run(ctx) })
+	return nil
+}
+
+// stop ends the prober and reporter, waits for both to return, and closes the
+// reporter's client connections. The worker calls it before replica.Stop,
+// which closes the replica connections the pings use. It does nothing if
+// start never ran.
+func (p *pollingReplica) stop() {
+	if p.cancel == nil {
+		return
+	}
+	p.cancel()
+	p.running.Wait()
+	p.closeClients()
 }
