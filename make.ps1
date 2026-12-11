@@ -70,6 +70,11 @@ Build-ProtoFile `
 	-GorumsOut internal/proto/hotstuffpb/hotstuff_gorums.pb.go
 
 Build-ProtoFile `
+	-SrcFile   internal/proto/pollingpb/polling.proto `
+	-GoOut     internal/proto/pollingpb/polling.pb.go `
+	-GorumsOut internal/proto/pollingpb/polling_gorums.pb.go
+
+Build-ProtoFile `
 	-SrcFile   internal/proto/orchestrationpb/orchestration.proto `
 	-GoOut     internal/proto/orchestrationpb/orchestration.pb.go
 

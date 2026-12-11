@@ -64,6 +64,15 @@ type ExperimentConfig struct {
 	// UseAggQC indicates whether or not to use aggregated QCs (Fast-HotStuff).
 	UseAggQC bool
 
+	// # PoLLiNg values (used only when LeaderRotation is "polling"):
+
+	// PollingProbeInterval is P, how often each replica pings every other replica (zero means 1s).
+	PollingProbeInterval time.Duration
+	// PollingReportInterval is R, how often each replica submits its signed RTT report (zero means 5s).
+	PollingReportInterval time.Duration
+	// PollingMinReports is the least number of reports about a target before it is eligible (zero means 2f+1).
+	PollingMinReports int
+
 	// # File path strings below:
 
 	// Cue is the path to optional .cue config file.
@@ -291,6 +300,15 @@ func (c *ExperimentConfig) CreateReplicaOpts() *orchestrationpb.ReplicaOpts {
 		TreePositions:     c.TreePositions,
 		TreeDelta:         durationpb.New(c.TreeDelta),
 		UseAggQC:          c.UseAggQC,
+
+		// PoLLiNg settings (read only when LeaderRotation is "polling") travel
+		// to every replica with the other options. Zero means the default:
+		// the worker applies P = 1s and R = 5s (polling.Intervals), and the
+		// polling leader-rotation module applies minReports = 2f+1 once it
+		// knows n.
+		PollingProbeInterval:  durationpb.New(c.PollingProbeInterval),
+		PollingReportInterval: durationpb.New(c.PollingReportInterval),
+		PollingMinReports:     uint32(max(c.PollingMinReports, 0)), // a negative value would wrap; treat it as 0 (default)
 	}
 }
 

@@ -34,11 +34,27 @@ config: {
 	// Consensus algorithm to use. (Default: "chainedhotstuff")
 	consensus: *"chainedhotstuff" | "simplehotstuff" | "fasthotstuff"
 	// Leader rotation strategy to use. (Default: "round-robin")
-	leaderRotation: *"round-robin" | "fixed" | "carousel" | "reputation"
+	leaderRotation: *"round-robin" | "fixed" | "carousel" | "reputation" | "polling"
 	// Cryptographic algorithm to use. (Default: "ecdsa")
 	crypto: *"ecdsa" | "eddsa" | "bls12"
 	// Communication protocol to use. (Default: "clique")
 	communication: *"clique" | "kauri"
+
+	// PoLLiNg options (optional; read only when leaderRotation is "polling").
+	// Durations are integers in nanoseconds, as for every duration set in a
+	// config file (e.g. 500000000 is 500 ms); 0 or absent selects the default.
+	// The loader also checks that the probe interval, after defaults, is below
+	// twice the report interval (samples expire after 2R).
+	//
+	// Probe interval P: how often every replica pings every other one. (Default: 1 s)
+	pollingProbeInterval?: int & >=0
+	// Report interval R: how often every replica submits its signed RTT report. (Default: 5 s)
+	pollingReportInterval?: int & >=0
+	// Reports needed about a replica before it can lead; below replicas. (Default: 0 = 2f+1)
+	pollingMinReports?: int & >=0 & <replicas
+	// Any other key starting with "polling" is a misspelling: reject it
+	// instead of silently ignoring it.
+	[=~"^polling" & !~"^polling(ProbeInterval|ReportInterval|MinReports)$"]: error("unknown PoLLiNg option; the keys are pollingProbeInterval, pollingReportInterval and pollingMinReports")
 
 	// Byzantine strategy for different replicas (optional).
 	byzantineStrategy?: {
