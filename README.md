@@ -20,6 +20,7 @@ _If you use this project for research, please cite the [APpLIED workshop paper](
     - [Linux and macOS](#linux-and-macos)
     - [Windows](#windows)
   - [Running Experiments](#running-experiments)
+  - [PoLLiNg Leader Rotation](#polling-leader-rotation)
   - [Safety Testing with Twins](#safety-testing-with-twins)
   - [Modules](#modules)
   - [Consensus Interfaces](#consensus-interfaces)
@@ -63,6 +64,48 @@ For a list of options, run `./hotstuff help run`.
 The `plot` command line utility can be used to create graphs from measurements.
 Run `./plot --help` for a list of options.
 
+## PoLLiNg Leader Rotation
+
+`polling` is a leader rotation that prefers replicas with low measured latency.
+Every replica pings every other replica, signs a report of the round-trip times (RTTs), and submits it as a client command.
+Once enough reports are committed, each view's leader is picked from the replicas whose median RTT is close to the typical one, using a hash of the shared seed and the view number, so all replicas agree without extra messages.
+When the committed data is not usable, it falls back to round-robin for that view.
+The design is in `docs/superpowers/specs/2026-12-11-polling-hotstuff-design.md` in the separate blockchain-polling repository.
+
+Run the 4-replica local example, which emulates Manila, Singapore, Tokyo and Frankfurt latencies for 30 s:
+
+```powershell
+.\make.ps1
+.\hotstuff.exe run --cue docs/polling/polling-manila.cue --duration 30s --log-level debug 2>&1 | Select-String "polling:"
+```
+
+The experiment duration is not a CUE field, so it is given with `--duration`.
+If you have no `~/.ssh/config`, the run fails with `failed to open ssh config file` even though it is local; pass `--ssh-config` with the path of an empty file.
+
+Log lines (debug level), taken from a real run:
+
+```text
+polling: view=1 fallback=round-robin reason=startup
+polling: view=6 fallback=round-robin reason=below-floor
+polling: view=8 fallback=round-robin reason=not-steady
+polling: view=70 candidates=[1 2 3] leader=3
+```
+
+- `candidates=[...] leader=N`: the PoLLiNg path was used. `candidates` are the replicas allowed to lead and `leader` is the pick. Replica 4 (Frankfurt) never appeared in `candidates`.
+- `fallback=round-robin reason=...`: round-robin was used for that view. Reasons:
+  - `startup`: no committed block yet.
+  - `small-view`: the view number is too small to look back.
+  - `not-steady`: the newest committed block is not the one expected for this view, so commits have stalled.
+  - `below-floor`: fewer than 2f+1 replicas qualify as candidates (for example, reports have not arrived yet).
+  - `missing-block`: a block needed to read the reports is not in the local cache.
+- In that run the first `candidates=` line appeared about 10 s after start, once the first reports had been committed.
+
+Notes:
+
+- Go 1.25.6 or newer. With Go 1.27 or newer, set `GOFLAGS=-tags=http2legacy` for every `go` command and for `make.ps1`/`make`, because grpc v1.78 needs x/net's legacy http2 code, which Go 1.27 hides behind that tag. In PowerShell: `$env:GOFLAGS='-tags=http2legacy'`.
+- Defaults: probe every 1 s, report every 5 s, samples expire after 2x the report interval, `minReports` is 2f+1, the candidate floor is 2f+1, alpha = 0.7, and the seed is the run's shared random seed.
+- The ping timeout equals the probe interval. It covers the request leg plus queueing (the emulated delay of the return leg is added after the reply), so a far peer is still measured as long as its one-way delay fits within the probe interval.
+- Report commands are ordinary client commands, so they are committed only when a leader proposes a batch. Under very light client load PoLLiNg may stay in round-robin longer.
 ## Safety Testing with Twins
 
 We have implemented the Twins strategy [6] for testing the safety of the consensus implementations.
