@@ -7,12 +7,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/relab/hotstuff"
 	"github.com/relab/hotstuff/core/logging"
 	"github.com/relab/hotstuff/internal/config"
 	"github.com/relab/hotstuff/internal/orchestration"
@@ -70,7 +73,10 @@ func makeCfg(
 	return cfg
 }
 
-func run(t *testing.T, cfg *config.ExperimentConfig) {
+// run runs the experiment with an in-process controller and worker. It
+// returns the worker so a test can inspect it after the run; tests that do
+// not need it ignore the result.
+func run(t *testing.T, cfg *config.ExperimentConfig) *orchestration.Worker {
 	t.Helper()
 
 	controllerStream, workerStream := net.Pipe()
@@ -97,6 +103,7 @@ func run(t *testing.T, cfg *config.ExperimentConfig) {
 	if err = <-c; err != nil {
 		t.Fatal(err)
 	}
+	return &worker
 }
 
 func TestOrchestration(t *testing.T) {
@@ -157,11 +164,20 @@ func TestOrchestration(t *testing.T) {
 }
 
 // TestPolling runs PoLLiNg leader rotation end to end on four replicas with
-// emulated locations (design: Testing, Integration): replicas probe each
-// other, submit signed RTT reports as client commands, and pick leaders from
-// the committed reports. The silentproposer case checks that the run keeps
-// committing with one Byzantine replica (reviewer E2 / R2.4). The test only
-// asserts that the experiment completes with matching command hashes.
+// emulated locations (design: Testing, Integration and Steady-state check):
+// replicas probe each other, submit signed RTT reports as client commands,
+// and pick leaders from the committed reports.
+//
+// Matching command hashes alone would also pass a run that commits nothing,
+// so the test reads the replicas' debug logs (see captureReplicaLogs):
+//   - both cases must commit blocks ("EXEC" lines); with silentproposer this
+//     shows the run keeps committing with one Byzantine replica (E2 / R2.4);
+//   - the fault-free case must take the PoLLiNg path at least once, and no
+//     candidate set or PoLLiNg-chosen leader may be replica 4 (Frankfurt),
+//     whose median RTT (221.6 ms) is above the threshold 75.3 / 0.7 = 107.6 ms;
+//   - Manila, Singapore and Tokyo must each hold a fresh RTT sample for
+//     Frankfurt, so Frankfurt is excluded by the threshold, not because no
+//     one could measure it.
 func TestPolling(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping slow test in short mode")
@@ -176,12 +192,99 @@ func TestPolling(t *testing.T) {
 		t.Run(test.Name("byzantine", tt.byzantine), func(t *testing.T) {
 			cfg := makeCfg(4, 2, rules.NameChainedHotStuff, crypto.NameECDSA, leaderrotation.NamePolling, tt.byzantine, 0, false, comm.NameClique)
 			cfg.Locations = []string{"Manila", "Singapore", "Tokyo", "Frankfurt"}
-			// Shorter than the 1 s / 5 s defaults so several reports are
-			// committed within the 5 s run.
-			cfg.PollingProbeInterval = 200 * time.Millisecond
+			// A ping times out after P. The timeout covers the request leg
+			// (up to about 128 ms to or from Frankfurt) plus any wait behind
+			// consensus messages on the same stream; P = 500 ms leaves room
+			// for both, so Frankfurt is measured (checked below) on top of
+			// the largest round trip, Manila-Frankfurt at about 255 ms.
+			// R = 1 s (instead of 5 s) commits several reports in the 5 s run.
+			cfg.PollingProbeInterval = 500 * time.Millisecond
 			cfg.PollingReportInterval = time.Second
-			run(t, cfg)
+
+			logs := captureReplicaLogs(t)
+			worker := run(t, cfg)
+			out := logs()
+
+			n := strings.Count(out, "EXEC: ") // one line per block committed, summed over the replicas
+			if n == 0 {
+				t.Fatal("no block was committed")
+			}
+			t.Logf("%d blocks committed (summed over the replicas)", n)
+			if tt.byzantine != nil {
+				return
+			}
+			checkPollingPath(t, out)
+			for id := hotstuff.ID(1); id <= 3; id++ {
+				found := false
+				for _, e := range worker.PollingSnapshot(id) {
+					if e.Target == 4 {
+						found = true
+						t.Logf("replica %d measured Frankfurt at %v", id, e.RTT)
+					}
+				}
+				if !found {
+					t.Errorf("replica %d has no fresh RTT sample for Frankfurt (4)", id)
+				}
+			}
 		})
+	}
+}
+
+// pollingLine matches the polling module's steady-state log line
+// "polling: view=V candidates=[a b c] leader=L" (protocol/leaderrotation/polling.go).
+var pollingLine = regexp.MustCompile(`polling: view=\d+ candidates=\[([0-9 ]*)\] leader=(\d+)`)
+
+// checkPollingPath asserts that the PoLLiNg path was taken at least once and
+// that Frankfurt (replica 4) never appears as a candidate or chosen leader.
+func checkPollingPath(t *testing.T, out string) {
+	t.Helper()
+	matches := pollingLine.FindAllStringSubmatch(out, -1)
+	if len(matches) == 0 {
+		t.Fatal("the PoLLiNg path was never taken (every view fell back to round-robin)")
+	}
+	for _, m := range matches {
+		if slices.Contains(strings.Fields(m[1]), "4") {
+			t.Fatalf("Frankfurt (4) is a candidate: %s", m[0])
+		}
+		if !slices.Contains([]string{"1", "2", "3"}, m[2]) {
+			t.Fatalf("PoLLiNg chose leader %s, want 1, 2 or 3: %s", m[2], m[0])
+		}
+	}
+	t.Logf("PoLLiNg path taken in %d leader selections", len(matches))
+}
+
+// captureReplicaLogs redirects the logs of every replica created afterwards
+// into a temporary file and returns a function that restores stderr and
+// returns what was logged. The replicas run in-process, and core/logging.New
+// writes to os.Stderr as it is when the logger is built, so replacing
+// os.Stderr before run is enough. The polling module ("leaderrotation") and
+// the committer ("consensus") log the checked lines at debug level, so only
+// those packages are raised to debug; cleanup puts them back to info (the
+// default) and restores os.Stderr even if the test fails.
+func captureReplicaLogs(t *testing.T) func() string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "replicas-*.log")
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stderr
+	os.Stderr = f
+	logging.SetPackageLogLevel("leaderrotation", "debug")
+	logging.SetPackageLogLevel("consensus", "debug")
+	restore := func() {
+		os.Stderr = orig
+		logging.SetPackageLogLevel("leaderrotation", "info")
+		logging.SetPackageLogLevel("consensus", "info")
+		_ = f.Close()
+	}
+	t.Cleanup(restore)
+	return func() string {
+		restore()
+		b, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
 	}
 }
 
