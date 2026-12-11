@@ -34,7 +34,7 @@ config: {
 	// Consensus algorithm to use. (Default: "chainedhotstuff")
 	consensus: *"chainedhotstuff" | "simplehotstuff" | "fasthotstuff"
 	// Leader rotation strategy to use. (Default: "round-robin")
-	leaderRotation: *"round-robin" | "fixed" | "carousel" | "reputation"
+	leaderRotation: *"round-robin" | "fixed" | "carousel" | "reputation" | "polling"
 	// Cryptographic algorithm to use. (Default: "ecdsa")
 	crypto: *"ecdsa" | "eddsa" | "bls12"
 	// Communication protocol to use. (Default: "clique")

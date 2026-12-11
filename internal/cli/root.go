@@ -58,6 +58,7 @@ use 'hotstuff help run' to view all possible parameters for this command.`,
 					leaderrotation.NameFixed,
 					leaderrotation.NameTree,
 					leaderrotation.NameReputation,
+					leaderrotation.NamePolling,
 				},
 				"--communication": {
 					comm.NameClique,

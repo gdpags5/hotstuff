@@ -211,7 +211,7 @@ func (w *Worker) createReplica(opts *orchestrationpb.ReplicaOpts) (*replica.Repl
 		base,
 	)
 
-	consensusRules, viewStates, leaderRotation, comm, viewDuration, err := initConsensusModules(depsCore, depsSecure, sender, opts)
+	consensusRules, viewStates, leaderRotation, comm, viewDuration, err := initConsensusModules(depsCore, depsSecure, sender, base, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -234,6 +234,7 @@ func initConsensusModules(
 	depsCore *wiring.Core,
 	depsSecure *wiring.Security,
 	sender *network.GorumsSender,
+	base crypto.Base,
 	opts *orchestrationpb.ReplicaOpts,
 ) (
 	consensus.Ruleset,
@@ -281,6 +282,8 @@ func initConsensusModules(
 		viewStates,
 		opts.GetLeaderRotation(),
 		consensusRules.ChainLength(),
+		base, // crypto.Base verifies the signed RTT reports (polling only)
+		leaderrotation.PollingOptions{},
 	)
 	if err != nil {
 		return nil, nil, nil, nil, nil, err
